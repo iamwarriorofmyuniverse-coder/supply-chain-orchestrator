@@ -24,9 +24,11 @@ A production-ready, local-first multi-agent supply chain control tower engineere
    # .\scripts\run_local.ps1     # Windows PowerShell
    ```
 3. **GitHub Container Registry (`ghcr.io`):**
-   Pushing to `main` publishes free public Docker images via [ghcr.yml](.github/workflows/ghcr.yml):
+   Pushing to `main` publishes multi-arch (`linux/amd64`, `linux/arm64`) public Docker images via [ghcr.yml](.github/workflows/ghcr.yml):
    - `ghcr.io/iamwarriorofmyuniverse-coder/supply-chain-orchestrator/backend:latest`
    - `ghcr.io/iamwarriorofmyuniverse-coder/supply-chain-orchestrator/frontend:latest`
+4. **Permanent 24/7 Free Public URL (Oracle Cloud Always Free):**
+   See [deploy/oci/README.md](deploy/oci/README.md) for the single-command `VM.Standard.A1.Flex` (`2 OCPUs`, `12 GB RAM`, persistent SQLite + automatic Caddy HTTPS + optional Ollama) deployment guide.
 
 ---
 

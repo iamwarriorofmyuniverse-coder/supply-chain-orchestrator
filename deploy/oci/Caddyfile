@@ -1,0 +1,5 @@
+{$PUBLIC_DOMAIN:http://:80} {
+    reverse_proxy frontend:3000 {
+        flush_interval -1
+    }
+}
