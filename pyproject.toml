@@ -1,0 +1,113 @@
+[build-system]
+requires = ["setuptools>=75.0.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "supply-chain-orchestrator"
+version = "0.1.0"
+description = "CPU-optimized, local-first MCP-Powered Multi-Agent Supply Chain & Inventory Orchestrator"
+readme = "AGENTS.md"
+requires-python = ">=3.11"
+dependencies = [
+    # --- MCP SDK & API Gateway ---
+    "mcp==2.3.0",
+    "fastapi==0.166.0",
+    "uvicorn[standard]==0.56.0",
+    "python-multipart==0.0.32",
+    "httpx==0.29.0",
+    # --- Strict Validation & Configuration ---
+    "pydantic==2.14.4",
+    "pydantic-settings==2.16.4",
+    "python-dotenv==1.2.4",
+    # --- Multi-Agent Orchestration & LLM Runtime ---
+    "langgraph==1.3.0",
+    "langgraph-checkpoint-sqlite==3.1.3",
+    "langchain-core==1.9.2",
+    "langchain-ollama==1.2.0",
+    "langchain-google-genai==4.6.0",
+    "ollama==0.6.5",
+    "google-genai==3.8.0",
+    "tenacity==9.1.4",
+    # --- Persistence, SOP Parsing & Structured Logging ---
+    "aiosqlite==0.22.1",
+    "pypdf==7.3.1",
+    "structlog==26.1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "ruff==0.17.6",
+    "mypy==2.4.1",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["shared*", "mcp_servers*", "agents*", "api*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = [
+    "-ra",
+    "--strict-markers",
+    "--cov=shared",
+    "--cov=mcp_servers",
+    "--cov=agents",
+    "--cov=api",
+    "--cov=scripts",
+    "--cov-report=term-missing",
+    "--cov-fail-under=80",
+]
+markers = [
+    "unit: Fast, offline deterministic unit tests",
+    "integration: End-to-end and MCP stdio roundtrip integration tests",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+exclude = ["frontend", ".venv", "data"]
+
+[tool.ruff.lint]
+select = [
+    "E",      # pycodestyle errors
+    "W",      # pycodestyle warnings
+    "F",      # pyflakes
+    "I",      # isort
+    "B",      # flake8-bugbear
+    "UP",     # pyupgrade
+    "N",      # pep8-naming
+    "ASYNC",  # flake8-async
+    "S",      # flake8-bandit (security checks)
+    "T20",    # flake8-print (prevents stdout corruption in MCP stdio servers)
+    "RUF",    # ruff-specific rules
+]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["S101"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+[tool.mypy]
+python_version = "3.11"
+plugins = ["pydantic.mypy"]
+strict = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+disallow_any_generics = true
+disallow_untyped_defs = true
+check_untyped_defs = true
+no_implicit_reexport = true
+exclude = ["frontend", "data"]
+
+[tool.pydantic-mypy]
+init_forbid_extra = true
+init_typed = true
+warn_required_dynamic_aliases = true

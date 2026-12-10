@@ -1,0 +1,201 @@
+"""Stateless, concurrency-safe MCP client bridge connecting agents to MCP servers."""
+
+import json
+import os
+import sys
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from mcp import Client, StdioServerParameters
+from mcp.server import MCPServer
+
+from shared.config import PROJECT_ROOT, Settings
+from shared.exceptions import MCPToolExecutionError
+from shared.logging import get_logger
+from shared.schemas.orchestrator import AgentStreamEvent
+
+MCPServerTarget = MCPServer | StdioServerParameters
+EventEmitter = Callable[[AgentStreamEvent], Awaitable[None]]
+
+
+@dataclass
+class StepToolMetrics:
+    """Mutable per-step tool invocation counters for telemetry calculation."""
+
+    total: int = 0
+    succeeded: int = 0
+
+    @property
+    def success_rate(self) -> float:
+        """Return ratio of succeeded tool calls in [0.0, 1.0]."""
+        if self.total == 0:
+            return 1.0
+        return round(self.succeeded / self.total, 4)
+
+
+def build_stdio_server_targets(
+    settings: Settings,
+    *,
+    inventory_script: Path | None = None,
+    policy_script: Path | None = None,
+) -> dict[str, StdioServerParameters]:
+    """Create StdioServerParameters for inventory_mcp and policy_mcp subprocesses."""
+    env = {
+        **os.environ,
+        "DATABASE_PATH": str(settings.database_path),
+        "SOP_BASE_DIR": str(settings.sop_base_dir),
+        "LOG_LEVEL": settings.log_level,
+    }
+    inv_path = inventory_script or (PROJECT_ROOT / "mcp_servers" / "inventory_mcp.py")
+    pol_path = policy_script or (PROJECT_ROOT / "mcp_servers" / "policy_mcp.py")
+    return {
+        "inventory": StdioServerParameters(command=sys.executable, args=[str(inv_path)], env=env),
+        "policy": StdioServerParameters(command=sys.executable, args=[str(pol_path)], env=env),
+    }
+
+
+def _extract_result_payload(result: Any) -> dict[str, Any]:
+    structured = getattr(result, "structured_content", None)
+    if isinstance(structured, dict):
+        return dict(structured)
+    content = getattr(result, "content", []) or []
+    if content:
+        text = getattr(content[0], "text", str(content[0]))
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            return {"raw_text": text}
+    return {}
+
+
+class MCPToolBridge:
+    """Executes typed tool calls against inventory_mcp and policy_mcp over MCP."""
+
+    def __init__(self, targets: Mapping[str, MCPServerTarget]) -> None:
+        self._targets = dict(targets)
+        self._active_clients: dict[str, Client] = {}
+        self._logger = get_logger("agents.mcp_client")
+
+    @asynccontextmanager
+    async def open_sessions(self) -> AsyncIterator[None]:
+        """Keep MCP client sessions open for the duration of an orchestrator task."""
+        async with AsyncExitStack() as stack:
+            opened: dict[str, Client] = {}
+            for key, target in self._targets.items():
+                client = await stack.enter_async_context(Client(target))
+                opened[key] = client
+            self._active_clients = opened
+            try:
+                yield
+            finally:
+                self._active_clients = {}
+
+    async def call_tool(
+        self,
+        server_key: str,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        metrics: StepToolMetrics,
+        thread_id: str,
+        trace_id: str,
+        agent_name: str,
+        emitter: EventEmitter | None = None,
+    ) -> dict[str, Any]:
+        """Invoke a single MCP tool, track success rate, and emit live SSE telemetry."""
+        if server_key not in self._targets:
+            raise MCPToolExecutionError(
+                f"Unknown MCP server target '{server_key}'.",
+                details={"server_key": server_key, "tool_name": tool_name},
+            )
+
+        metrics.total += 1
+        try:
+            active_client = self._active_clients.get(server_key)
+            if active_client is not None:
+                result = await active_client.call_tool(tool_name, arguments)
+            else:
+                async with Client(self._targets[server_key]) as client:
+                    result = await client.call_tool(tool_name, arguments)
+        except Exception as exc:
+            self._logger.error(
+                "mcp_bridge_transport_error",
+                trace_id=trace_id,
+                thread_id=thread_id,
+                agent_name=agent_name,
+                mcp_server=server_key,
+                tool_name=tool_name,
+                error=str(exc),
+            )
+            await _safe_emit(
+                emitter,
+                AgentStreamEvent(
+                    event_type="tool_call",
+                    thread_id=thread_id,
+                    trace_id=trace_id,
+                    agent_name=agent_name,
+                    message=f"MCP tool '{tool_name}' failed: {exc}",
+                    data={"server": server_key, "tool": tool_name, "success": False},
+                    timestamp=datetime.now(UTC).isoformat(),
+                ),
+            )
+            raise MCPToolExecutionError(
+                f"MCP tool '{tool_name}' transport error: {exc}",
+                details={"server_key": server_key, "tool_name": tool_name},
+            ) from exc
+
+        if getattr(result, "is_error", False):
+            err_blocks = getattr(result, "content", []) or []
+            err_msg = str(getattr(err_blocks[0], "text", err_blocks[0])) if err_blocks else "error"
+            self._logger.warning(
+                "mcp_bridge_tool_rejected",
+                trace_id=trace_id,
+                thread_id=thread_id,
+                agent_name=agent_name,
+                mcp_server=server_key,
+                tool_name=tool_name,
+                error=err_msg,
+            )
+            await _safe_emit(
+                emitter,
+                AgentStreamEvent(
+                    event_type="tool_call",
+                    thread_id=thread_id,
+                    trace_id=trace_id,
+                    agent_name=agent_name,
+                    message=f"MCP tool '{tool_name}' returned error: {err_msg}",
+                    data={"server": server_key, "tool": tool_name, "success": False},
+                    timestamp=datetime.now(UTC).isoformat(),
+                ),
+            )
+            raise MCPToolExecutionError(
+                err_msg,
+                details={"server_key": server_key, "tool_name": tool_name},
+            )
+
+        metrics.succeeded += 1
+        payload = _extract_result_payload(result)
+        await _safe_emit(
+            emitter,
+            AgentStreamEvent(
+                event_type="tool_call",
+                thread_id=thread_id,
+                trace_id=trace_id,
+                agent_name=agent_name,
+                message=f"Executed {server_key}.{tool_name}",
+                data={"server": server_key, "tool": tool_name, "success": True},
+                timestamp=datetime.now(UTC).isoformat(),
+            ),
+        )
+        return payload
+
+
+async def _safe_emit(emitter: EventEmitter | None, event: AgentStreamEvent) -> None:
+    if emitter is not None:
+        await emitter(event)

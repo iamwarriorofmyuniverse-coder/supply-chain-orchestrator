@@ -1,0 +1,36 @@
+# Pinned, conflict-verified Python dependencies (Python >=3.11, CPU-only runtime)
+# Verified via `pip install --dry-run` against PyPI.
+
+# --- MCP SDK & FastAPI Gateway ---
+mcp==2.3.0
+fastapi==0.166.0
+uvicorn[standard]==0.56.0
+python-multipart==0.0.32
+httpx==0.29.0
+
+# --- Strict Validation & Configuration ---
+pydantic==2.14.4
+pydantic-settings==2.16.4
+python-dotenv==1.2.4
+
+# --- Multi-Agent Orchestration & LLM Runtime (Ollama primary + Gemini fallback) ---
+langgraph==1.3.0
+langgraph-checkpoint-sqlite==3.1.3
+langchain-core==1.9.2
+langchain-ollama==1.2.0
+langchain-google-genai==4.6.0
+ollama==0.6.5
+google-genai==3.8.0
+tenacity==9.1.4
+
+# --- Local SQLite Persistence, SOP Parsing & Structured Logging ---
+aiosqlite==0.22.1
+pypdf==7.3.1
+structlog==26.1.0
+
+# --- Testing, Linting & Static Type Checking ---
+pytest==9.2.0
+pytest-asyncio==1.5.0
+pytest-cov==7.1.0
+ruff==0.17.6
+mypy==2.4.1
