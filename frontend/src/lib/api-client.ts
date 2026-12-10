@@ -16,10 +16,9 @@ export function getApiBaseUrl(): string {
     return configured.replace(/\/$/, "");
   }
   if (typeof window !== "undefined") {
-    const host = window.location.hostname || "127.0.0.1";
-    return `http://${host}:8000`;
+    return "/backend";
   }
-  return "http://127.0.0.1:8000";
+  return (process.env.BACKEND_INTERNAL_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
 }
 
 async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {

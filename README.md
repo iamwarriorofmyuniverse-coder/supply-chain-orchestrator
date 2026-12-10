@@ -1,6 +1,32 @@
 # MCP-Powered Multi-Agent Supply Chain & Inventory Orchestrator
 
-A production-ready, local-first multi-agent supply chain control tower engineered for **CPU-only laptops (Intel Core i7 11th Gen, no dedicated GPU)**. It pairs isolated **Model Context Protocol (MCP)** tool servers with a **LangGraph** state machine, **SQLite WAL + FTS5**, **Ollama** (`qwen2.5:3b` / `llama3.2:3b`) with a **Gemini API** fallback adapter, a **FastAPI** SSE backend, and a **Next.js App Router** dashboard.
+[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/iamwarriorofmyuniverse-coder/supply-chain-orchestrator?quickstart=1)
+[![CI](https://github.com/iamwarriorofmyuniverse-coder/supply-chain-orchestrator/actions/workflows/ci.yml/badge.svg)](https://github.com/iamwarriorofmyuniverse-coder/supply-chain-orchestrator/actions/workflows/ci.yml)
+[![Publish GHCR Containers](https://github.com/iamwarriorofmyuniverse-coder/supply-chain-orchestrator/actions/workflows/ghcr.yml/badge.svg)](https://github.com/iamwarriorofmyuniverse-coder/supply-chain-orchestrator/actions/workflows/ghcr.yml)
+
+A production-ready, local-first multi-agent supply chain control tower engineered for **CPU-only laptops (Intel Core i7 11th Gen, no dedicated GPU)** and **zero-external-account GitHub execution**. It pairs isolated **Model Context Protocol (MCP)** tool servers with a **LangGraph** state machine, **SQLite WAL + FTS5**, **Ollama** (`qwen2.5:3b` / `llama3.2:3b`) with a **Gemini API** fallback adapter, a **FastAPI** SSE backend, and a **Next.js App Router** dashboard with same-origin REST + SSE proxying.
+
+---
+
+## Run Directly Through GitHub (Zero External Cloud Accounts)
+
+1. **1-Click Live Cloud App in Browser (GitHub Codespaces):**
+   - Click **[Open in GitHub Codespaces](https://codespaces.new/iamwarriorofmyuniverse-coder/supply-chain-orchestrator?quickstart=1)** (or **Code -> Codespaces -> Create codespace on main**).
+   - GitHub Free personal accounts include **120 core-hours/month** and **15 GB storage**.
+   - [.devcontainer/setup.sh](.devcontainer/setup.sh) installs Python + Node dependencies, seeds `data/enterprise.db`, and builds the frontend; [.devcontainer/start.sh](.devcontainer/start.sh) launches FastAPI (`:8000`) and Next.js (`:3000`) automatically and opens port `3000` preview.
+   - All browser REST and SSE requests stream same-origin through Next.js (`/backend/*` -> `127.0.0.1:8000`), so **only port `3000` needs to be opened**—zero CORS issues on `*.app.github.dev`.
+   - *(Why not GitHub Pages alone? GitHub Pages only serves static HTML/JS and cannot execute Python `FastAPI`, `stdio` MCP subprocesses, or `SQLite`; GitHub Codespaces runs the full stack natively inside GitHub.)*
+2. **One-Command Local Clone (`git clone`):**
+   ```bash
+   git clone https://github.com/iamwarriorofmyuniverse-coder/supply-chain-orchestrator.git
+   cd supply-chain-orchestrator
+   ./scripts/run_local.sh        # macOS / Linux
+   # .\scripts\run_local.ps1     # Windows PowerShell
+   ```
+3. **GitHub Container Registry (`ghcr.io`):**
+   Pushing to `main` publishes free public Docker images via [ghcr.yml](.github/workflows/ghcr.yml):
+   - `ghcr.io/iamwarriorofmyuniverse-coder/supply-chain-orchestrator/backend:latest`
+   - `ghcr.io/iamwarriorofmyuniverse-coder/supply-chain-orchestrator/frontend:latest`
 
 ---
 
@@ -114,4 +140,4 @@ npm run build
 - **Quantized Context Discipline**: Ollama runs `qwen2.5:3b` (`Q4_K_M`, ~1.9 GB RAM) with `num_ctx=4096`, `num_predict=512`, `temperature=0.0`, `keep_alive="15m"`, and an `asyncio.Semaphore(1)` concurrency lock to prevent multi-core CPU thread thrashing.
 - **Persistent MCP Subprocess Sessions**: `MCPToolBridge.open_sessions()` keeps `inventory_mcp` and `policy_mcp` `stdio` pipes warm for the entire graph execution rather than respawning Python on every tool call.
 - **SQLite WAL Isolation**: Operational state (`data/enterprise.db`) and LangGraph checkpoints (`data/checkpoints.db`) run in separate WAL-mode SQLite databases (`busy_timeout=5000`) to avoid write-lock contention.
-- **Observed Offline Test Suite Timing**: The full 17-test offline suite (including `stdio` MCP subprocess handshakes and FastAPI SSE + HITL roundtrips) passes on CPU (`89.28%` statement coverage) with `$0.00` cloud API spend.
+- **Observed Offline Test Suite Timing**: The full 17-test offline suite (including `stdio` MCP subprocess handshakes and FastAPI SSE + HITL roundtrips) passes on CPU (`89.40%` statement coverage) with `$0.00` cloud API spend.
