@@ -76,7 +76,7 @@ export function InventoryShipmentsPanel({
           <div className="w-full overflow-x-auto">
             <table className="w-full min-w-[680px] text-left text-xs">
               <thead>
-                <tr className="border-b border-slate-200 text-slate-500">
+                <tr className="border-b border-[var(--border)] text-[var(--muted-foreground)]">
                   <th className="pb-2.5 font-semibold">SKU</th>
                   <th className="pb-2.5 font-semibold">Part Name</th>
                   <th className="pb-2.5 font-semibold">Tier</th>
@@ -87,13 +87,13 @@ export function InventoryShipmentsPanel({
                   <th className="pb-2.5 text-right font-semibold">Action</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100">
+              <tbody className="divide-y divide-[var(--border-subtle)]">
                 {inventory.slice(0, 12).map((item) => (
-                  <tr key={item.sku_id} className="hover:bg-slate-50/70">
-                    <td className="py-2.5 font-mono font-semibold text-slate-900">
+                  <tr key={item.sku_id} className="hover:bg-[var(--surface-hover)]">
+                    <td className="py-2.5 font-mono font-semibold text-[var(--foreground)]">
                       {item.sku_id}
                     </td>
-                    <td className="py-2.5 text-slate-700">{item.part_name}</td>
+                    <td className="py-2.5 text-[var(--foreground-soft)]">{item.part_name}</td>
                     <td className="py-2.5">
                       <Badge
                         variant={
@@ -107,22 +107,22 @@ export function InventoryShipmentsPanel({
                         {item.priority_tier}
                       </Badge>
                     </td>
-                    <td className="py-2.5 text-slate-600">{item.warehouse_id}</td>
+                    <td className="py-2.5 text-[var(--muted-foreground)]">{item.warehouse_id}</td>
                     <td className="py-2.5 text-right font-mono tabular-nums">
                       <span
                         className={
                           item.below_reorder_point
-                            ? "font-bold text-rose-600"
-                            : "text-slate-700"
+                            ? "font-bold text-[var(--tone-critical-text)]"
+                            : "text-[var(--foreground-soft)]"
                         }
                       >
                         {item.available_qty}
                       </span>
                     </td>
-                    <td className="py-2.5 text-right font-mono tabular-nums text-slate-600">
+                    <td className="py-2.5 text-right font-mono tabular-nums text-[var(--muted-foreground)]">
                       {item.reorder_point}
                     </td>
-                    <td className="py-2.5 text-right font-mono tabular-nums text-slate-700">
+                    <td className="py-2.5 text-right font-mono tabular-nums text-[var(--foreground-soft)]">
                       {formatCurrency(item.unit_cost_usd)}
                     </td>
                     <td className="py-2.5 text-right">
@@ -146,7 +146,7 @@ export function InventoryShipmentsPanel({
           <div className="w-full overflow-x-auto">
             <table className="w-full min-w-[680px] text-left text-xs">
               <thead>
-                <tr className="border-b border-slate-200 text-slate-500">
+                <tr className="border-b border-[var(--border)] text-[var(--muted-foreground)]">
                   <th className="pb-2.5 font-semibold">PO ID</th>
                   <th className="pb-2.5 font-semibold">SKU</th>
                   <th className="pb-2.5 font-semibold">Supplier</th>
@@ -156,14 +156,14 @@ export function InventoryShipmentsPanel({
                   <th className="pb-2.5 text-right font-semibold">Est. SLA Penalty</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100">
+              <tbody className="divide-y divide-[var(--border-subtle)]">
                 {shipments.map((s) => (
-                  <tr key={s.po_id} className="hover:bg-slate-50/70">
-                    <td className="py-2.5 font-mono font-semibold text-slate-900">
+                  <tr key={s.po_id} className="hover:bg-[var(--surface-hover)]">
+                    <td className="py-2.5 font-mono font-semibold text-[var(--foreground)]">
                       {s.po_id}
                     </td>
-                    <td className="py-2.5 font-mono text-slate-700">{s.sku_id}</td>
-                    <td className="py-2.5 text-slate-700">
+                    <td className="py-2.5 font-mono text-[var(--foreground-soft)]">{s.sku_id}</td>
+                    <td className="py-2.5 text-[var(--foreground-soft)]">
                       {s.supplier_name} ({s.supplier_tier})
                     </td>
                     <td className="py-2.5">
@@ -173,13 +173,13 @@ export function InventoryShipmentsPanel({
                         {s.priority_tier}
                       </Badge>
                     </td>
-                    <td className="py-2.5 text-right font-mono font-bold text-rose-600">
+                    <td className="py-2.5 text-right font-mono font-bold text-[var(--tone-critical-text)]">
                       {s.days_delayed}d
                     </td>
-                    <td className="py-2.5 text-right font-mono tabular-nums text-slate-800">
+                    <td className="py-2.5 text-right font-mono tabular-nums text-[var(--foreground)]">
                       {formatCurrency(s.total_cost_usd)}
                     </td>
-                    <td className="py-2.5 text-right font-mono tabular-nums text-amber-700">
+                    <td className="py-2.5 text-right font-mono tabular-nums text-[var(--tone-warning-text)]">
                       {formatCurrency(s.estimated_penalty_usd)} ({s.sla_penalty_pct}%)
                     </td>
                   </tr>
@@ -194,15 +194,15 @@ export function InventoryShipmentsPanel({
             {sops.map((doc) => (
               <div
                 key={doc.file_name}
-                className="flex flex-col rounded-lg border border-slate-200 bg-slate-50 p-3.5"
+                className="flex flex-col rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] p-3.5"
               >
                 <div className="mb-2 flex items-center justify-between gap-2">
-                  <span className="truncate font-mono text-xs font-semibold text-slate-900">
+                  <span className="truncate font-mono text-xs font-semibold text-[var(--foreground)]">
                     {doc.file_name}
                   </span>
                   <Badge>{doc.size_bytes} B</Badge>
                 </div>
-                <pre className="max-h-48 overflow-y-auto whitespace-pre-wrap font-sans text-xs leading-relaxed text-slate-600">
+                <pre className="max-h-48 overflow-y-auto whitespace-pre-wrap font-sans text-xs leading-relaxed text-[var(--muted-foreground)]">
                   {doc.content}
                 </pre>
               </div>

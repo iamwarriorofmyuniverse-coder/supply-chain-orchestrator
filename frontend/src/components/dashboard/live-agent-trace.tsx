@@ -72,12 +72,12 @@ export function LiveAgentTrace({
       <CardHeader className="gap-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <Terminal className="h-4 w-4 text-slate-700" />
+            <Terminal className="h-4 w-4 text-[var(--foreground-soft)]" />
             <CardTitle>Live Agent Trace Panel</CardTitle>
           </div>
           <div className="flex items-center gap-2">
             {activeThreadId ? (
-              <span className="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-600">
+              <span className="rounded bg-[var(--muted)] px-2 py-0.5 font-mono text-xs text-[var(--muted-foreground)]">
                 {activeThreadId}
               </span>
             ) : null}
@@ -119,13 +119,13 @@ export function LiveAgentTrace({
             value={prompt}
             onChange={(e) => onPromptChange(e.target.value)}
             placeholder="Describe supply chain disruption to audit..."
-            className="h-9 min-w-0 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-slate-400 focus:bg-white focus:outline-none"
+            className="h-9 min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface-input)] px-3 text-sm text-[var(--foreground)] placeholder:text-[var(--muted-foreground)] focus:border-[var(--ring-focus)] focus:bg-[var(--card)] focus:outline-none"
           />
           <select
             aria-label="Target SKU"
             value={selectedSku}
             onChange={(e) => onSelectedSkuChange(e.target.value)}
-            className="h-9 rounded-lg border border-slate-200 bg-white px-2.5 text-sm text-slate-800 focus:border-slate-400 focus:outline-none sm:w-48"
+            className="h-9 rounded-lg border border-[var(--border)] bg-[var(--card)] px-2.5 text-sm text-[var(--foreground)] focus:border-[var(--ring-focus)] focus:outline-none sm:w-48"
           >
             <option value="">Auto-Scan Low Stock</option>
             {lowStockChoices.map((sku) => (
@@ -159,18 +159,18 @@ export function LiveAgentTrace({
                 <span
                   className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium ${
                     isActive && streamState === "STREAMING"
-                      ? "bg-sky-600 text-white"
+                      ? "bg-[var(--tone-info-solid)] text-white"
                       : isActive && streamState === "AWAITING_APPROVAL"
-                        ? "bg-amber-500 text-white"
+                        ? "bg-[var(--tone-warning-solid)] text-white"
                         : stageReached
-                          ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200"
-                          : "bg-slate-100 text-slate-500"
+                          ? "bg-[var(--tone-success-bg)] text-[var(--tone-success-text)] ring-1 ring-[var(--tone-success-border)]"
+                          : "bg-[var(--muted)] text-[var(--muted-foreground)]"
                   }`}
                 >
                   {stage.label}
                 </span>
                 {idx < PIPELINE_STAGES.length - 1 ? (
-                  <span className="text-xs text-slate-300">→</span>
+                  <span className="text-xs text-[var(--muted-foreground)]">→</span>
                 ) : null}
               </div>
             );
@@ -180,12 +180,12 @@ export function LiveAgentTrace({
 
       <CardContent className="flex-1">
         {events.length === 0 ? (
-          <div className="flex h-64 flex-col items-center justify-center rounded-lg border border-dashed border-slate-200 bg-slate-50/70 p-6 text-center">
-            <Bot className="mb-2 h-8 w-8 text-slate-400" />
-            <p className="text-sm font-medium text-slate-700">
+          <div className="flex h-64 flex-col items-center justify-center rounded-lg border border-dashed border-[var(--border)] bg-[var(--surface-subtle)] p-6 text-center">
+            <Bot className="mb-2 h-8 w-8 text-[var(--muted-foreground)]" />
+            <p className="text-sm font-medium text-[var(--foreground)]">
               Ready to orchestrate MCP supply chain audit
             </p>
-            <p className="mt-1 max-w-md text-xs text-slate-500">
+            <p className="mt-1 max-w-md text-xs text-[var(--muted-foreground)]">
               Select a SKU (such as <code className="font-mono">SKU-IGBT-102</code>) or run a
               full warehouse scan to watch Auditor, Compliance, and Action agents execute live.
             </p>
@@ -209,12 +209,12 @@ export function LiveAgentTrace({
                   key={`${ev.timestamp}-${index}`}
                   className={`rounded-lg border p-3 text-sm ${
                     isInterrupt
-                      ? "border-amber-200 bg-amber-50/70"
+                      ? "border-[var(--tone-warning-border)] bg-[var(--tone-warning-bg)]"
                       : isTool
-                        ? "border-slate-200 bg-slate-50"
+                        ? "border-[var(--border)] bg-[var(--surface-subtle)]"
                         : isComplete
-                          ? "border-emerald-200 bg-emerald-50/60"
-                          : "border-slate-200 bg-white"
+                          ? "border-[var(--tone-success-border)] bg-[var(--tone-success-bg)]"
+                          : "border-[var(--border)] bg-[var(--card)]"
                   }`}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -242,17 +242,17 @@ export function LiveAgentTrace({
                         {ev.agent_name}
                       </Badge>
                       {toolName ? (
-                        <span className="rounded bg-slate-200/80 px-2 py-0.5 font-mono text-xs text-slate-800">
+                        <span className="rounded bg-[var(--muted)] px-2 py-0.5 font-mono text-xs text-[var(--foreground)]">
                           {serverName ? `${serverName}.` : ""}
                           {toolName}
                         </span>
                       ) : null}
                     </div>
-                    <span className="font-mono text-[11px] text-slate-400">
+                    <span className="font-mono text-[11px] text-[var(--muted-foreground)]">
                       {formatTime(ev.timestamp)}
                     </span>
                   </div>
-                  <p className="mt-1.5 break-words text-xs leading-relaxed text-slate-700">
+                  <p className="mt-1.5 break-words text-xs leading-relaxed text-[var(--foreground-soft)]">
                     {ev.message}
                   </p>
                 </div>

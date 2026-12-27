@@ -7,6 +7,7 @@ import { FinOpsTelemetryBar } from "@/components/dashboard/finops-telemetry-bar"
 import { HitlApprovalQueue } from "@/components/dashboard/hitl-approval-queue";
 import { InventoryShipmentsPanel } from "@/components/dashboard/inventory-shipments-panel";
 import { LiveAgentTrace } from "@/components/dashboard/live-agent-trace";
+import { ThemeCustomizer } from "@/components/dashboard/theme-customizer";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { subscribeAuditStream, supplyChainApi } from "@/lib/api-client";
@@ -179,18 +180,18 @@ export default function ControlTowerPage() {
   };
 
   return (
-    <div className="min-h-screen w-full overflow-x-hidden bg-slate-50">
-      <header className="sticky top-0 z-20 border-b border-slate-200 bg-white/95 backdrop-blur">
+    <div className="min-h-screen w-full overflow-x-hidden bg-[var(--background)] text-[var(--foreground)]">
+      <header className="sticky top-0 z-20 border-b border-[var(--border)] bg-[var(--surface-header)] backdrop-blur">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
           <div className="flex min-w-0 items-center gap-3">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-slate-900 text-white">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)]">
               <Boxes className="h-5 w-5" />
             </div>
             <div className="min-w-0">
-              <h1 className="truncate text-base font-bold tracking-tight text-slate-900 sm:text-lg">
+              <h1 className="truncate text-base font-bold tracking-tight text-[var(--foreground)] sm:text-lg">
                 Supply Chain Control Tower
               </h1>
-              <p className="truncate text-xs text-slate-500">
+              <p className="truncate text-xs text-[var(--muted-foreground)]">
                 MCP Multi-Agent Inventory &amp; SLA Orchestrator
               </p>
             </div>
@@ -207,6 +208,7 @@ export default function ControlTowerPage() {
                 ? `Ollama: ${health.ollama_model}`
                 : "Local CPU Guardrail"}
             </Badge>
+            <ThemeCustomizer />
             <Button
               size="sm"
               variant="outline"
@@ -223,7 +225,7 @@ export default function ControlTowerPage() {
         {errorBanner ? (
           <div
             role="alert"
-            className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800"
+            className="rounded-lg border border-[var(--tone-critical-border)] bg-[var(--tone-critical-bg)] px-4 py-3 text-sm text-[var(--tone-critical-text)]"
           >
             {errorBanner}
           </div>

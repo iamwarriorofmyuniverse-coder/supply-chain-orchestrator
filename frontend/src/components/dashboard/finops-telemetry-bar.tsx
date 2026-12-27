@@ -48,17 +48,17 @@ export function FinOpsTelemetryBar({
       <Card className="min-w-0">
         <CardContent className="flex items-start justify-between gap-3">
           <div className="min-w-0 space-y-1">
-            <p className="text-xs font-medium uppercase tracking-wider text-slate-500">
+            <p className="text-xs font-medium uppercase tracking-wider text-[var(--muted-foreground)]">
               Avg Agent Latency
             </p>
-            <p className="text-2xl font-bold tabular-nums text-slate-900">
+            <p className="text-2xl font-bold tabular-nums text-[var(--foreground)]">
               {avgLatency.toFixed(1)} ms
             </p>
-            <p className="truncate text-xs text-slate-500">
+            <p className="truncate text-xs text-[var(--muted-foreground)]">
               {totalSteps} steps logged · {avgTps.toFixed(1)} tok/s
             </p>
           </div>
-          <div className="shrink-0 rounded-lg bg-sky-50 p-2.5 text-sky-600">
+          <div className="shrink-0 rounded-lg bg-[var(--tone-info-bg)] p-2.5 text-[var(--tone-info-text)]">
             <Gauge className="h-5 w-5" />
           </div>
         </CardContent>
@@ -67,22 +67,22 @@ export function FinOpsTelemetryBar({
       <Card className="min-w-0">
         <CardContent className="flex items-start justify-between gap-3">
           <div className="min-w-0 space-y-1">
-            <p className="text-xs font-medium uppercase tracking-wider text-slate-500">
+            <p className="text-xs font-medium uppercase tracking-wider text-[var(--muted-foreground)]">
               Local Compute Cost
             </p>
             <div className="flex flex-wrap items-center gap-2">
-              <p className="text-2xl font-bold tabular-nums text-emerald-700">
+              <p className="text-2xl font-bold tabular-nums text-[var(--tone-success-text)]">
                 {localComputeCost}
               </p>
               <Badge variant="success">CPU Local</Badge>
             </div>
-            <p className="truncate text-xs text-slate-500">
+            <p className="truncate text-xs text-[var(--muted-foreground)]">
               {cloudCalls === 0
                 ? "Zero cloud API spend (Ollama / local)"
                 : `${cloudCalls} Gemini fallback step(s)`}
             </p>
           </div>
-          <div className="shrink-0 rounded-lg bg-emerald-50 p-2.5 text-emerald-600">
+          <div className="shrink-0 rounded-lg bg-[var(--tone-success-bg)] p-2.5 text-[var(--tone-success-text)]">
             <Cpu className="h-5 w-5" />
           </div>
         </CardContent>
@@ -91,17 +91,17 @@ export function FinOpsTelemetryBar({
       <Card className="min-w-0">
         <CardContent className="flex items-start justify-between gap-3">
           <div className="min-w-0 space-y-1">
-            <p className="text-xs font-medium uppercase tracking-wider text-slate-500">
+            <p className="text-xs font-medium uppercase tracking-wider text-[var(--muted-foreground)]">
               SLA Risks Resolved
             </p>
-            <p className="text-2xl font-bold tabular-nums text-slate-900">
+            <p className="text-2xl font-bold tabular-nums text-[var(--foreground)]">
               {slaRisksResolved}
             </p>
-            <p className="truncate text-xs text-slate-500">
+            <p className="truncate text-xs text-[var(--muted-foreground)]">
               {pendingCount} pending HITL · {delayedCount} overdue POs
             </p>
           </div>
-          <div className="shrink-0 rounded-lg bg-amber-50 p-2.5 text-amber-600">
+          <div className="shrink-0 rounded-lg bg-[var(--tone-warning-bg)] p-2.5 text-[var(--tone-warning-text)]">
             <ShieldCheck className="h-5 w-5" />
           </div>
         </CardContent>
@@ -110,11 +110,11 @@ export function FinOpsTelemetryBar({
       <Card className="min-w-0">
         <CardContent className="flex items-start justify-between gap-3">
           <div className="min-w-0 space-y-1">
-            <p className="text-xs font-medium uppercase tracking-wider text-slate-500">
+            <p className="text-xs font-medium uppercase tracking-wider text-[var(--muted-foreground)]">
               MCP Tool Success Rate
             </p>
             <div className="flex flex-wrap items-center gap-2">
-              <p className="text-2xl font-bold tabular-nums text-slate-900">
+              <p className="text-2xl font-bold tabular-nums text-[var(--foreground)]">
                 {toolSuccessPct}%
               </p>
               <Badge variant={toolSuccessPct === 100 ? "success" : "warning"}>
@@ -122,11 +122,11 @@ export function FinOpsTelemetryBar({
                 Live
               </Badge>
             </div>
-            <p className="truncate text-xs text-slate-500">
+            <p className="truncate text-xs text-[var(--muted-foreground)]">
               inventory_mcp + policy_mcp verified
             </p>
           </div>
-          <div className="shrink-0 rounded-lg bg-slate-100 p-2.5 text-slate-700">
+          <div className="shrink-0 rounded-lg bg-[var(--surface-subtle)] p-2.5 text-[var(--foreground-soft)]">
             <CheckCircle2 className="h-5 w-5" />
           </div>
         </CardContent>

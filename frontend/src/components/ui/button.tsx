@@ -5,16 +5,22 @@ import { cva, type VariantProps } from "class-variance-authority";
 import { cn } from "@/lib/utils";
 
 const buttonVariants = cva(
-  "inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-lg text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 disabled:pointer-events-none disabled:opacity-50 cursor-pointer",
+  "inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-lg text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring-focus)] disabled:pointer-events-none disabled:opacity-50 cursor-pointer",
   {
     variants: {
       variant: {
-        default: "bg-slate-900 text-slate-50 shadow-xs hover:bg-slate-800",
-        success: "bg-emerald-600 text-white shadow-xs hover:bg-emerald-700",
-        destructive: "bg-rose-600 text-white shadow-xs hover:bg-rose-700",
-        outline: "border border-slate-200 bg-white text-slate-900 shadow-2xs hover:bg-slate-100",
-        secondary: "bg-slate-100 text-slate-900 hover:bg-slate-200",
-        ghost: "text-slate-700 hover:bg-slate-100",
+        default:
+          "bg-[var(--primary)] text-[var(--primary-foreground)] shadow-xs hover:bg-[var(--primary-hover)]",
+        success:
+          "bg-[var(--tone-success-solid)] text-white shadow-xs hover:opacity-90",
+        destructive:
+          "bg-[var(--tone-critical-solid)] text-white shadow-xs hover:opacity-90",
+        outline:
+          "border border-[var(--border)] bg-[var(--card)] text-[var(--foreground)] shadow-2xs hover:bg-[var(--surface-subtle)]",
+        secondary:
+          "bg-[var(--muted)] text-[var(--foreground)] hover:bg-[var(--accent)]",
+        ghost:
+          "text-[var(--foreground-soft)] hover:bg-[var(--surface-subtle)]",
       },
       size: {
         default: "h-9 px-4 py-2",
