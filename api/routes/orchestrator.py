@@ -9,9 +9,11 @@ from fastapi import APIRouter, Depends, Query, status
 from fastapi.responses import JSONResponse
 from sse_starlette import EventSourceResponse
 
+from agents.mcp_client import unwrap_duplicate_pending_error
 from agents.runner import get_run_snapshot, resume_approval_run, start_audit_run
 from api.dependencies import AppRuntime, get_runtime
 from shared.db import open_sqlite_connection
+from shared.exceptions import MCPToolExecutionError
 from shared.logging import get_logger
 from shared.schemas.orchestrator import (
     ApprovalDecisionRequest,
@@ -65,16 +67,22 @@ async def trigger_audit(
     trace_id = f"TRC-{uuid4().hex[:10].upper()}"
 
     if wait:
-        return await start_audit_run(
-            graph=runtime.graph,
-            mcp_bridge=runtime.mcp_bridge,
-            db_path=runtime.settings.database_path,
-            prompt=payload.prompt,
-            sku_id=payload.sku_id,
-            thread_id=thread_id,
-            trace_id=trace_id,
-            emitter=runtime.event_bus.publish,
-        )
+        try:
+            return await start_audit_run(
+                graph=runtime.graph,
+                mcp_bridge=runtime.mcp_bridge,
+                db_path=runtime.settings.database_path,
+                prompt=payload.prompt,
+                sku_id=payload.sku_id,
+                thread_id=thread_id,
+                trace_id=trace_id,
+                emitter=runtime.event_bus.publish,
+            )
+        except (MCPToolExecutionError, BaseExceptionGroup) as exc:
+            dup_err = unwrap_duplicate_pending_error(exc)
+            if dup_err is not None:
+                raise dup_err from exc
+            raise
 
     task = asyncio.create_task(
         _run_background_audit(

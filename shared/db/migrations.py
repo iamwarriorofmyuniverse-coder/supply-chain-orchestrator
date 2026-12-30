@@ -3,6 +3,7 @@
 from pathlib import Path
 
 from shared.db.connection import open_sqlite_connection
+from shared.exceptions import DatabaseOperationError
 
 SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
@@ -141,9 +142,45 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
 )
 
 
+_ACTIVE_PENDING_SKU_INDEX_SQL = """
+CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_approvals_active_sku
+ON pending_approvals(sku_id)
+WHERE status = 'PENDING_APPROVAL';
+"""
+
+
 async def initialize_database(db_path: Path) -> None:
-    """Create all enterprise tables and indexes idempotently."""
+    """Create all enterprise tables and indexes idempotently without deleting existing data."""
     async with open_sqlite_connection(db_path) as conn:
         for statement in SCHEMA_STATEMENTS:
             await conn.execute(statement)
+
+        # Safely detect pre-existing duplicate pending drafts before enforcing partial unique index.
+        async with conn.execute(
+            """
+            SELECT sku_id, GROUP_CONCAT(approval_id, ',') AS approval_ids, COUNT(*) AS cnt
+            FROM pending_approvals
+            WHERE status = 'PENDING_APPROVAL'
+            GROUP BY sku_id
+            HAVING COUNT(*) > 1;
+            """
+        ) as cur:
+            duplicates = await cur.fetchall()
+
+        if duplicates:
+            summary = [
+                {
+                    "sku_id": str(row["sku_id"]),
+                    "approval_ids": str(row["approval_ids"]).split(","),
+                    "count": int(row["cnt"]),
+                }
+                for row in duplicates
+            ]
+            raise DatabaseOperationError(
+                "Cannot enforce unique active pending PO index: duplicate PENDING_APPROVAL rows exist. "
+                "Resolve or reject duplicates manually before retrying migration.",
+                details={"duplicate_pending_skus": summary},
+            )
+
+        await conn.execute(_ACTIVE_PENDING_SKU_INDEX_SQL)
         await conn.commit()

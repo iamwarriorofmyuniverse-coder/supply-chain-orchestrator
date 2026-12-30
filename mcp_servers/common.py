@@ -1,5 +1,6 @@
 """Shared MCPServer bootstrap, Pydantic error wrapping, and stderr telemetry helpers."""
 
+import json
 import time
 from typing import Any
 
@@ -8,7 +9,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import ValidationError
 
 from shared.config import get_settings
-from shared.exceptions import OrchestratorError
+from shared.exceptions import DuplicatePendingOrderError, OrchestratorError
 from shared.logging import configure_logging, get_logger
 
 
@@ -51,6 +52,9 @@ def raise_tool_error(
             duration_ms=duration_ms,
             error_detail=exc.message,
         )
+        if isinstance(exc, DuplicatePendingOrderError) and exc.details:
+            details_json = json.dumps(exc.details, sort_keys=True)
+            return ToolError(f"[{exc.code}] {exc.message} | DETAILS={details_json}")
         return ToolError(f"[{exc.code}] {exc.message}")
 
     logger.error(

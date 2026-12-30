@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -14,7 +15,7 @@ from mcp import Client, StdioServerParameters
 from mcp.server import MCPServer
 
 from shared.config import PROJECT_ROOT, Settings
-from shared.exceptions import MCPToolExecutionError
+from shared.exceptions import DuplicatePendingOrderError, MCPToolExecutionError
 from shared.logging import get_logger
 from shared.schemas.orchestrator import AgentStreamEvent
 
@@ -56,6 +57,62 @@ def build_stdio_server_targets(
         "inventory": StdioServerParameters(command=sys.executable, args=[str(inv_path)], env=env),
         "policy": StdioServerParameters(command=sys.executable, args=[str(pol_path)], env=env),
     }
+
+
+_DUPLICATE_PO_PATTERN = re.compile(
+    r"\[DUPLICATE_PENDING_PO\]\s*(?P<msg>.+?)(?:\s*\|\s*DETAILS=(?P<details>\{.*\}))?$",
+    re.DOTALL,
+)
+
+
+def _parse_duplicate_pending_tool_error(err_msg: str) -> tuple[str, dict[str, Any]] | None:
+    """Extract clean message and structured JSON details from a DUPLICATE_PENDING_PO MCP error."""
+    match = _DUPLICATE_PO_PATTERN.search(err_msg)
+    if match is None:
+        return None
+    domain_msg = match.group("msg").strip()
+    raw_details = match.group("details")
+    parsed_details: dict[str, Any] = {}
+    if raw_details:
+        try:
+            loaded = json.loads(raw_details)
+            if isinstance(loaded, dict):
+                parsed_details = loaded
+        except json.JSONDecodeError:
+            parsed_details = {}
+    return domain_msg, parsed_details
+
+
+def unwrap_duplicate_pending_error(exc: BaseException) -> DuplicatePendingOrderError | None:
+    """Return a DuplicatePendingOrderError only when every leaf in exc is a DUPLICATE_PENDING_PO error."""
+    leaves: list[BaseException] = []
+    stack: list[BaseException] = [exc]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, BaseExceptionGroup):
+            stack.extend(current.exceptions)
+        else:
+            leaves.append(current)
+
+    if not leaves:
+        return None
+
+    matched: DuplicatePendingOrderError | None = None
+    for leaf in leaves:
+        if isinstance(leaf, DuplicatePendingOrderError):
+            matched = matched or leaf
+            continue
+        if (
+            isinstance(leaf, MCPToolExecutionError)
+            and leaf.details.get("error_code") == "DUPLICATE_PENDING_PO"
+        ):
+            raw_details = leaf.details.get("error_details")
+            details = dict(raw_details) if isinstance(raw_details, dict) else {}
+            domain_msg = str(leaf.details.get("domain_message") or leaf.message)
+            matched = matched or DuplicatePendingOrderError(domain_msg, details=details)
+            continue
+        return None
+    return matched
 
 
 def _extract_result_payload(result: Any) -> dict[str, Any]:
@@ -174,10 +231,14 @@ class MCPToolBridge:
                     timestamp=datetime.now(UTC).isoformat(),
                 ),
             )
-            raise MCPToolExecutionError(
-                err_msg,
-                details={"server_key": server_key, "tool_name": tool_name},
-            )
+            err_details: dict[str, Any] = {"server_key": server_key, "tool_name": tool_name}
+            parsed_dup = _parse_duplicate_pending_tool_error(err_msg)
+            if parsed_dup is not None:
+                domain_msg, dup_details = parsed_dup
+                err_details["error_code"] = "DUPLICATE_PENDING_PO"
+                err_details["domain_message"] = domain_msg
+                err_details["error_details"] = dup_details
+            raise MCPToolExecutionError(err_msg, details=err_details)
 
         metrics.succeeded += 1
         payload = _extract_result_payload(result)

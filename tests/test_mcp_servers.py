@@ -1,6 +1,8 @@
 """Unit and MCP protocol tests for inventory_mcp, policy_mcp, and database seeding."""
 
+import asyncio
 import os
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -10,11 +12,18 @@ from mcp import Client, ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from mcp_servers.inventory_mcp import mcp as inventory_server
+from mcp_servers.orders_service import create_pending_po_draft
 from mcp_servers.policy_mcp import mcp as policy_server
 from mcp_servers.policy_service import resolve_safe_sop_files
 from scripts.seed_db import seed_enterprise_database
 from shared.config import PROJECT_ROOT
-from shared.exceptions import PathTraversalError
+from shared.db.migrations import SCHEMA_STATEMENTS, initialize_database
+from shared.exceptions import (
+    DatabaseOperationError,
+    DuplicatePendingOrderError,
+    PathTraversalError,
+)
+from shared.schemas.orders import DraftPurchaseOrderInput
 
 
 @pytest.mark.unit
@@ -401,3 +410,224 @@ async def test_stdio_subprocess_roundtrip(seeded_env: tuple[Path, Path]) -> None
             assert not res.is_error
             assert res.structured_content is not None
             assert res.structured_content["total_hits"] >= 1
+
+
+@pytest.mark.unit
+async def test_duplicate_pending_po_blocked_and_allowed_after_resolution(
+    seeded_env: tuple[Path, Path],
+) -> None:
+    db_path, _ = seeded_env
+    async with Client(inventory_server) as client:
+        first = await client.call_tool(
+            "draft_purchase_order",
+            {
+                "sku_id": "SKU-MCU-101",
+                "supplier_id": "SUP-001",
+                "quantity": 100,
+                "urgency_level": "HIGH",
+                "shipping_mode": "STANDARD_GROUND",
+                "justification": "Initial replenishment draft for low stock SKU.",
+            },
+        )
+        assert not first.is_error
+        first_data = first.structured_content
+        assert first_data is not None
+
+        # Sequential duplicate (same SKU, same supplier) rejected
+        dup_same = await client.call_tool(
+            "draft_purchase_order",
+            {
+                "sku_id": "SKU-MCU-101",
+                "supplier_id": "SUP-001",
+                "quantity": 120,
+                "urgency_level": "HIGH",
+                "shipping_mode": "STANDARD_GROUND",
+                "justification": "Duplicate replenishment attempt for same supplier.",
+            },
+        )
+        assert dup_same.is_error
+        err_same = str(dup_same.content[0])
+        assert "DUPLICATE_PENDING_PO" in err_same
+        assert first_data["po_reference"] in err_same
+
+        # Duplicate across different active supplier also rejected (per-SKU scope)
+        dup_other_sup = await client.call_tool(
+            "draft_purchase_order",
+            {
+                "sku_id": "SKU-MCU-101",
+                "supplier_id": "SUP-002",
+                "quantity": 60,
+                "urgency_level": "HIGH",
+                "shipping_mode": "STANDARD_GROUND",
+                "justification": "Duplicate replenishment attempt via backup supplier.",
+            },
+        )
+        assert dup_other_sup.is_error
+        assert "DUPLICATE_PENDING_PO" in str(dup_other_sup.content[0])
+
+        # Mark first draft APPROVED -> new draft for same SKU is now allowed
+        async with aiosqlite.connect(str(db_path)) as conn:
+            await conn.execute(
+                "UPDATE pending_approvals SET status = 'APPROVED' WHERE approval_id = ?;",
+                (first_data["approval_id"],),
+            )
+            await conn.commit()
+
+        second = await client.call_tool(
+            "draft_purchase_order",
+            {
+                "sku_id": "SKU-MCU-101",
+                "supplier_id": "SUP-001",
+                "quantity": 100,
+                "urgency_level": "HIGH",
+                "shipping_mode": "STANDARD_GROUND",
+                "justification": "Fresh replenishment after prior draft was approved.",
+            },
+        )
+        assert not second.is_error
+        second_data = second.structured_content
+        assert second_data is not None
+
+        # Mark second draft REJECTED -> new draft for same SKU is again allowed
+        async with aiosqlite.connect(str(db_path)) as conn:
+            await conn.execute(
+                "UPDATE pending_approvals SET status = 'REJECTED' WHERE approval_id = ?;",
+                (second_data["approval_id"],),
+            )
+            await conn.commit()
+
+        third = await client.call_tool(
+            "draft_purchase_order",
+            {
+                "sku_id": "SKU-MCU-101",
+                "supplier_id": "SUP-001",
+                "quantity": 100,
+                "urgency_level": "HIGH",
+                "shipping_mode": "STANDARD_GROUND",
+                "justification": "Fresh replenishment after prior draft was rejected.",
+            },
+        )
+        assert not third.is_error
+
+    async with aiosqlite.connect(str(db_path)) as conn:
+        async with conn.execute(
+            "SELECT status, COUNT(*) FROM pending_approvals GROUP BY status;"
+        ) as cur:
+            counts = {str(r[0]): int(r[1]) for r in await cur.fetchall()}
+    assert counts == {"APPROVED": 1, "REJECTED": 1, "PENDING_APPROVAL": 1}
+
+
+@pytest.mark.unit
+async def test_concurrent_draft_po_race_allows_only_one(
+    seeded_env: tuple[Path, Path],
+) -> None:
+    db_path, _ = seeded_env
+    req_a = DraftPurchaseOrderInput(
+        sku_id="SKU-MCU-101",
+        supplier_id="SUP-001",
+        quantity=100,
+        urgency_level="HIGH",
+        shipping_mode="STANDARD_GROUND",
+        justification="Concurrent replenishment attempt A.",
+    )
+    req_b = DraftPurchaseOrderInput(
+        sku_id="SKU-MCU-101",
+        supplier_id="SUP-002",
+        quantity=60,
+        urgency_level="HIGH",
+        shipping_mode="STANDARD_GROUND",
+        justification="Concurrent replenishment attempt B.",
+    )
+    outcomes = await asyncio.gather(
+        create_pending_po_draft(db_path, req_a),
+        create_pending_po_draft(db_path, req_b),
+        return_exceptions=True,
+    )
+    successes = [o for o in outcomes if not isinstance(o, BaseException)]
+    failures = [o for o in outcomes if isinstance(o, DuplicatePendingOrderError)]
+    assert len(successes) == 1
+    assert len(failures) == 1
+    winner = successes[0]
+    assert failures[0].code == "DUPLICATE_PENDING_PO"
+    assert failures[0].details["sku_id"] == "SKU-MCU-101"
+    assert failures[0].details["existing_approval_id"] == winner.approval_id
+    assert failures[0].details["existing_po_reference"] == winner.po_reference
+
+    async with aiosqlite.connect(str(db_path)) as conn:
+        async with conn.execute(
+            "SELECT COUNT(*) FROM pending_approvals WHERE sku_id = 'SKU-MCU-101' AND status = 'PENDING_APPROVAL';"
+        ) as cur:
+            row = await cur.fetchone()
+            assert row is not None and int(row[0]) == 1
+
+
+@pytest.mark.unit
+async def test_direct_sqlite_insert_blocked_by_partial_unique_index(
+    seeded_env: tuple[Path, Path],
+) -> None:
+    db_path, _ = seeded_env
+    insert_sql = """
+        INSERT INTO pending_approvals (
+            approval_id, po_reference, sku_id, supplier_id, quantity,
+            unit_price_usd, estimated_total_usd, shipping_mode, urgency_level,
+            requires_executive_signoff, justification, policy_notes_json,
+            requested_by, status, created_at
+        ) VALUES (?, ?, 'SKU-MCU-101', ?, 100, 50.0, 5000.0, 'STANDARD_GROUND', 'HIGH', 0,
+                  'Direct SQL insert test', '[]', 'test', 'PENDING_APPROVAL', '2026-01-01T00:00:00Z');
+    """
+    async with aiosqlite.connect(str(db_path)) as conn:
+        await conn.execute(insert_sql, ("APR-DIRECT-1", "DRAFT-PO-DIR1", "SUP-001"))
+        await conn.commit()
+        with pytest.raises(sqlite3.IntegrityError):
+            await conn.execute(insert_sql, ("APR-DIRECT-2", "DRAFT-PO-DIR2", "SUP-002"))
+            await conn.commit()
+
+
+@pytest.mark.unit
+async def test_migration_preserves_existing_duplicates_and_raises(
+    tmp_path: Path,
+) -> None:
+    legacy_db = tmp_path / "legacy.db"
+    async with aiosqlite.connect(str(legacy_db)) as conn:
+        for stmt in SCHEMA_STATEMENTS:
+            await conn.execute(stmt)
+        await conn.execute(
+            """
+            INSERT INTO suppliers VALUES (
+                'SUP-001', 'Legacy Supplier', 'US', 'a@b.example', 'PRIMARY',
+                5, 10, 0.95, 2.0, 'ACTIVE'
+            );
+            """
+        )
+        await conn.execute(
+            """
+            INSERT INTO inventory VALUES (
+                'SKU-MCU-101', 'Legacy MCU', 'MCU', 'WH-1', 'CRITICAL',
+                5, 0, 20, 10, 2.0, 50.0, 'SUP-001', '2026-01-01T00:00:00Z'
+            );
+            """
+        )
+        for idx in (1, 2):
+            await conn.execute(
+                """
+                INSERT INTO pending_approvals (
+                    approval_id, po_reference, sku_id, supplier_id, quantity,
+                    unit_price_usd, estimated_total_usd, shipping_mode, urgency_level,
+                    requires_executive_signoff, justification, policy_notes_json,
+                    requested_by, status, created_at
+                ) VALUES (?, ?, 'SKU-MCU-101', 'SUP-001', 100, 50.0, 5000.0,
+                          'STANDARD_GROUND', 'HIGH', 0, 'Pre-existing duplicate', '[]',
+                          'legacy', 'PENDING_APPROVAL', '2026-01-01T00:00:00Z');
+                """,
+                (f"APR-LEG-{idx}", f"DRAFT-PO-LEG{idx}"),
+            )
+        await conn.commit()
+
+    with pytest.raises(DatabaseOperationError) as exc_info:
+        await initialize_database(legacy_db)
+    assert "SKU-MCU-101" in str(exc_info.value.details)
+
+    async with aiosqlite.connect(str(legacy_db)) as conn:
+        async with conn.execute("SELECT COUNT(*) FROM pending_approvals;") as cur:
+            row = await cur.fetchone()
+            assert row is not None and int(row[0]) == 2

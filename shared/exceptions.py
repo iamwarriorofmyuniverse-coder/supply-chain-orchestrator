@@ -73,3 +73,10 @@ class MCPToolExecutionError(OrchestratorError):
 
     def __init__(self, message: str, *, details: dict[str, Any] | None = None) -> None:
         super().__init__(message, code="MCP_TOOL_ERROR", details=details)
+
+
+class DuplicatePendingOrderError(OrchestratorError):
+    """Raised when a PENDING_APPROVAL purchase order draft already exists for a SKU."""
+
+    def __init__(self, message: str, *, details: dict[str, Any] | None = None) -> None:
+        super().__init__(message, code="DUPLICATE_PENDING_PO", details=details)

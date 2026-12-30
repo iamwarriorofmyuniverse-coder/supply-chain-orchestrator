@@ -1,6 +1,7 @@
 """Async SQLite queries and SOP-checked pending PO drafting for inventory_mcp."""
 
 import json
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,7 @@ import aiosqlite
 from mcp_servers.inventory_service import parse_priority_tier
 from shared.db import open_sqlite_connection
 from shared.exceptions import (
+    DuplicatePendingOrderError,
     RecordNotFoundError,
     SupplierUnavailableError,
     ValidationDomainError,
@@ -188,10 +190,43 @@ async def _fetch_po_entities(
     return sku_row, sup_row
 
 
+async def _find_active_pending_draft(
+    conn: aiosqlite.Connection, sku_id: str
+) -> aiosqlite.Row | None:
+    async with conn.execute(
+        """
+        SELECT approval_id, po_reference, supplier_id
+        FROM pending_approvals
+        WHERE sku_id = ? AND status = 'PENDING_APPROVAL'
+        LIMIT 1;
+        """,
+        (sku_id,),
+    ) as cur:
+        return await cur.fetchone()
+
+
+def _build_duplicate_pending_error(
+    sku_id: str, existing: aiosqlite.Row
+) -> DuplicatePendingOrderError:
+    approval_id = str(existing["approval_id"])
+    po_ref = str(existing["po_reference"])
+    supplier_id = str(existing["supplier_id"])
+    return DuplicatePendingOrderError(
+        f"Pending purchase order draft '{po_ref}' ({approval_id}) already exists for SKU '{sku_id}'. "
+        "Approve or reject the existing draft before creating another.",
+        details={
+            "sku_id": sku_id,
+            "existing_approval_id": approval_id,
+            "existing_po_reference": po_ref,
+            "existing_supplier_id": supplier_id,
+        },
+    )
+
+
 async def create_pending_po_draft(
     db_path: Path, params: DraftPurchaseOrderInput
 ) -> DraftPurchaseOrderResult:
-    """Validate SOP constraints and persist a draft PO in pending_approvals (no auto-execution)."""
+    """Validate SOP constraints and persist a single active draft PO per SKU in pending_approvals."""
     async with open_sqlite_connection(db_path) as conn:
         sku_row, sup_row = await _fetch_po_entities(conn, params.sku_id, params.supplier_id)
         unit_price = float(sku_row["unit_cost_usd"])
@@ -203,38 +238,49 @@ async def create_pending_po_draft(
             params=params,
         )
 
+        existing = await _find_active_pending_draft(conn, params.sku_id)
+        if existing is not None:
+            raise _build_duplicate_pending_error(params.sku_id, existing)
+
         now_iso = datetime.now(UTC).isoformat()
         uid = uuid4().hex[:8].upper()
         approval_id = f"APR-{uid}"
         po_reference = f"DRAFT-PO-{uid}"
 
-        await conn.execute(
-            """
-            INSERT INTO pending_approvals (
-                approval_id, po_reference, sku_id, supplier_id, quantity,
-                unit_price_usd, estimated_total_usd, shipping_mode, urgency_level,
-                requires_executive_signoff, justification, policy_notes_json,
-                requested_by, status, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', ?);
-            """,
-            (
-                approval_id,
-                po_reference,
-                params.sku_id,
-                params.supplier_id,
-                params.quantity,
-                unit_price,
-                est_total,
-                params.shipping_mode,
-                params.urgency_level,
-                1 if requires_exec else 0,
-                params.justification,
-                json.dumps(policy_notes),
-                params.requested_by,
-                now_iso,
-            ),
-        )
-        await conn.commit()
+        try:
+            await conn.execute(
+                """
+                INSERT INTO pending_approvals (
+                    approval_id, po_reference, sku_id, supplier_id, quantity,
+                    unit_price_usd, estimated_total_usd, shipping_mode, urgency_level,
+                    requires_executive_signoff, justification, policy_notes_json,
+                    requested_by, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', ?);
+                """,
+                (
+                    approval_id,
+                    po_reference,
+                    params.sku_id,
+                    params.supplier_id,
+                    params.quantity,
+                    unit_price,
+                    est_total,
+                    params.shipping_mode,
+                    params.urgency_level,
+                    1 if requires_exec else 0,
+                    params.justification,
+                    json.dumps(policy_notes),
+                    params.requested_by,
+                    now_iso,
+                ),
+            )
+            await conn.commit()
+        except sqlite3.IntegrityError as exc:
+            await conn.rollback()
+            winner = await _find_active_pending_draft(conn, params.sku_id)
+            if winner is not None:
+                raise _build_duplicate_pending_error(params.sku_id, winner) from exc
+            raise
 
     return DraftPurchaseOrderResult(
         approval_id=approval_id,

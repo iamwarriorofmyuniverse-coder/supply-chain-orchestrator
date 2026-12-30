@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from langgraph.types import Command
 
-from agents.mcp_client import EventEmitter, MCPToolBridge
+from agents.mcp_client import EventEmitter, MCPToolBridge, unwrap_duplicate_pending_error
 from agents.run_store import get_run_snapshot, upsert_workflow_run
 from agents.state import OrchestratorState
 from shared.exceptions import RecordNotFoundError
@@ -82,13 +82,17 @@ async def start_audit_run(
             active_agent="error",
         )
         if emitter is not None:
+            dup_err = unwrap_duplicate_pending_error(exc)
+            error_msg = f"[{dup_err.code}] {dup_err.message}" if dup_err is not None else str(exc)
+            error_data = {"code": dup_err.code, **dup_err.details} if dup_err is not None else {}
             await emitter(
                 AgentStreamEvent(
                     event_type="run_error",
                     thread_id=run_thread_id,
                     trace_id=run_trace_id,
                     agent_name="orchestrator",
-                    message=f"Workflow failed: {exc}",
+                    message=f"Workflow failed: {error_msg}",
+                    data=error_data,
                     timestamp=datetime.now(UTC).isoformat(),
                 )
             )
