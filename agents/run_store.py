@@ -90,10 +90,11 @@ async def get_run_snapshot(
     values: dict[str, Any] = dict(getattr(state, "values", {}) or {})
     tasks = getattr(state, "tasks", ()) or ()
     interrupt_payload: HITLInterruptPayload | None = None
-    for task in tasks:
-        if getattr(task, "interrupts", None):
-            interrupt_payload = HITLInterruptPayload.model_validate(task.interrupts[0].value)
-            break
+    if run_row["status"] == "AWAITING_APPROVAL":
+        for task in tasks:
+            if getattr(task, "interrupts", None):
+                interrupt_payload = HITLInterruptPayload.model_validate(task.interrupts[0].value)
+                break
 
     telemetry = [
         TelemetryRecord(

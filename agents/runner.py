@@ -1,5 +1,9 @@
 """Execution lifecycle and HITL resumption for the supply chain LangGraph."""
 
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -12,6 +16,7 @@ from agents.run_store import get_run_snapshot, upsert_workflow_run
 from agents.state import OrchestratorState
 from shared.db import open_sqlite_connection
 from shared.exceptions import ApprovalConflictError
+from shared.logging import get_logger
 from shared.schemas.orchestrator import (
     AgentStreamEvent,
     ApprovalDecisionRequest,
@@ -19,7 +24,46 @@ from shared.schemas.orchestrator import (
     WorkflowStatus,
 )
 
-__all__ = ["get_run_snapshot", "resume_approval_run", "start_audit_run"]
+__all__ = [
+    "ThreadLockRegistry",
+    "get_run_snapshot",
+    "resume_approval_run",
+    "start_audit_run",
+]
+
+_logger = get_logger("agents.runner")
+
+
+@dataclass
+class _RefCountedLock:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    waiters: int = 0
+
+
+class ThreadLockRegistry:
+    """Reference-counted per-thread asyncio.Lock registry that evicts idle entries."""
+
+    def __init__(self) -> None:
+        self._locks: dict[str, _RefCountedLock] = {}
+
+    @asynccontextmanager
+    async def acquire(self, thread_id: str) -> AsyncIterator[None]:
+        """Serialize operations for thread_id while keeping unrelated threads concurrent."""
+        entry = self._locks.get(thread_id)
+        if entry is None:
+            entry = _RefCountedLock()
+            self._locks[thread_id] = entry
+        entry.waiters += 1
+        try:
+            async with entry.lock:
+                yield
+        finally:
+            entry.waiters -= 1
+            if entry.waiters == 0 and self._locks.get(thread_id) is entry:
+                del self._locks[thread_id]
+
+
+_DEFAULT_LOCK_REGISTRY = ThreadLockRegistry()
 
 
 async def start_audit_run(
@@ -152,55 +196,58 @@ async def resume_approval_run(
     thread_id: str,
     decision: ApprovalDecisionRequest,
     emitter: EventEmitter | None = None,
+    lock_registry: ThreadLockRegistry | None = None,
 ) -> RunStatusResponse:
     """Resume an interrupted LangGraph workflow with human approve/reject decision."""
-    snapshot = await get_run_snapshot(graph=graph, db_path=db_path, thread_id=thread_id)
-    if snapshot.status != "AWAITING_APPROVAL":
-        current_status: str = snapshot.status
-        if snapshot.pending_approval_id is not None:
-            async with open_sqlite_connection(db_path) as conn:
-                async with conn.execute(
-                    "SELECT status FROM pending_approvals WHERE approval_id = ?;",
-                    (snapshot.pending_approval_id,),
-                ) as cur:
-                    row = await cur.fetchone()
-                    if row is not None:
-                        current_status = str(row["status"])
-        raise ApprovalConflictError(
-            f"Thread '{thread_id}' is not awaiting approval (status={current_status}).",
-            details={
-                "thread_id": thread_id,
-                "approval_id": snapshot.pending_approval_id,
-                "current_status": current_status,
-            },
-        )
-
-    config: dict[str, Any] = {"configurable": {"thread_id": thread_id}}
-    result = await graph.ainvoke(Command(resume=decision.model_dump()), config)
-    final_status: WorkflowStatus = (
-        "COMPLETED" if result.get("final_status") == "COMPLETED" else "REJECTED"
-    )
-    await upsert_workflow_run(
-        db_path,
-        thread_id=thread_id,
-        trace_id=snapshot.trace_id,
-        trigger_prompt=snapshot.trigger_prompt,
-        target_sku_id=None,
-        status=final_status,
-        active_agent="hitl_gate",
-        approval_id=snapshot.pending_approval_id,
-        summary=result.get("mitigation_plan"),
-    )
-    if emitter is not None:
-        await emitter(
-            AgentStreamEvent(
-                event_type="run_completed",
-                thread_id=thread_id,
-                trace_id=snapshot.trace_id,
-                agent_name="orchestrator",
-                message=f"Workflow finalized with status {final_status}.",
-                data={"status": final_status},
-                timestamp=datetime.now(UTC).isoformat(),
+    registry = lock_registry or _DEFAULT_LOCK_REGISTRY
+    async with registry.acquire(thread_id):
+        snapshot = await get_run_snapshot(graph=graph, db_path=db_path, thread_id=thread_id)
+        if snapshot.status != "AWAITING_APPROVAL":
+            current_status: str = snapshot.status
+            if (
+                snapshot.status in ("COMPLETED", "REJECTED")
+                and snapshot.pending_approval_id is not None
+            ):
+                async with open_sqlite_connection(db_path) as conn:
+                    async with conn.execute(
+                        "SELECT status FROM pending_approvals WHERE approval_id = ?;",
+                        (snapshot.pending_approval_id,),
+                    ) as cur:
+                        row = await cur.fetchone()
+                        if row is not None and str(row["status"]) != "PENDING_APPROVAL":
+                            current_status = str(row["status"])
+            raise ApprovalConflictError(
+                f"Thread '{thread_id}' is not awaiting approval (status={current_status}).",
+                details={
+                    "thread_id": thread_id,
+                    "approval_id": snapshot.pending_approval_id,
+                    "current_status": current_status,
+                },
             )
+
+        config: dict[str, Any] = {"configurable": {"thread_id": thread_id}}
+        result = await graph.ainvoke(Command(resume=decision.model_dump()), config)
+        final_status: WorkflowStatus = (
+            "COMPLETED" if result.get("final_status") == "COMPLETED" else "REJECTED"
         )
-    return await get_run_snapshot(graph=graph, db_path=db_path, thread_id=thread_id)
+        if emitter is not None:
+            try:
+                await emitter(
+                    AgentStreamEvent(
+                        event_type="run_completed",
+                        thread_id=thread_id,
+                        trace_id=snapshot.trace_id,
+                        agent_name="orchestrator",
+                        message=f"Workflow finalized with status {final_status}.",
+                        data={"status": final_status},
+                        timestamp=datetime.now(UTC).isoformat(),
+                    )
+                )
+            except Exception as exc:
+                _logger.warning(
+                    "resume_completion_emitter_failed",
+                    thread_id=thread_id,
+                    trace_id=snapshot.trace_id,
+                    error=str(exc),
+                )
+        return await get_run_snapshot(graph=graph, db_path=db_path, thread_id=thread_id)

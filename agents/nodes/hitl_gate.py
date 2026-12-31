@@ -16,6 +16,7 @@ from shared.exceptions import (
     DatabaseOperationError,
     RecordNotFoundError,
 )
+from shared.logging import get_logger
 from shared.schemas.orchestrator import (
     AgentStreamEvent,
     ApprovalDecisionRequest,
@@ -24,12 +25,15 @@ from shared.schemas.orchestrator import (
     MitigationActionPlan,
 )
 
+_logger = get_logger("agents.nodes.hitl_gate")
+
 
 async def _apply_hitl_decision(
     db_path: Path,
     *,
     approval_id: str,
     decision: ApprovalDecisionRequest,
+    thread_id: str | None = None,
 ) -> str | None:
     now = datetime.now(UTC)
     now_iso = now.isoformat()
@@ -124,6 +128,39 @@ async def _apply_hitl_decision(
                         expected_iso,
                     ),
                 )
+
+            if thread_id is not None:
+                final_run_status = "COMPLETED" if decision.decision == "APPROVED" else "REJECTED"
+                async with conn.execute(
+                    """
+                    UPDATE workflow_runs
+                    SET status = ?, active_agent = 'hitl_gate', updated_at = ?
+                    WHERE thread_id = ?
+                      AND status = 'AWAITING_APPROVAL';
+                    """,
+                    (final_run_status, now_iso, thread_id),
+                ) as run_cur:
+                    run_updated = run_cur.rowcount
+                if run_updated != 1:
+                    async with conn.execute(
+                        "SELECT status FROM workflow_runs WHERE thread_id = ?;",
+                        (thread_id,),
+                    ) as run_state_cur:
+                        run_row = await run_state_cur.fetchone()
+                    if run_row is None:
+                        raise RecordNotFoundError(
+                            f"Workflow run '{thread_id}' not found.",
+                            details={"thread_id": thread_id},
+                        )
+                    current_run_status = str(run_row["status"])
+                    raise ApprovalConflictError(
+                        f"Thread '{thread_id}' is not awaiting approval (status={current_run_status}).",
+                        details={
+                            "thread_id": thread_id,
+                            "approval_id": approval_id,
+                            "current_status": current_run_status,
+                        },
+                    )
             await conn.commit()
         except BaseException:
             if conn.in_transaction:
@@ -171,7 +208,10 @@ def make_hitl_gate_node(
         started = time.perf_counter()
         decision = ApprovalDecisionRequest.model_validate(resume_data)
         created_po_id = await _apply_hitl_decision(
-            db_path, approval_id=approval_id, decision=decision
+            db_path,
+            approval_id=approval_id,
+            decision=decision,
+            thread_id=state["thread_id"],
         )
         final_status = "COMPLETED" if decision.decision == "APPROVED" else "REJECTED"
         summary_msg = (
@@ -179,32 +219,50 @@ def make_hitl_gate_node(
             + (f" (created PO {created_po_id})." if created_po_id else ".")
         )
 
-        await record_agent_telemetry(
-            db_path,
-            trace_id=state["trace_id"],
-            thread_id=state["thread_id"],
-            agent_name="hitl_gate",
-            latency_ms=(time.perf_counter() - started) * 1000.0,
-            llm_result=None,
-            tool_metrics=StepToolMetrics(),
-            status="SUCCESS",
-        )
+        try:
+            await record_agent_telemetry(
+                db_path,
+                trace_id=state["trace_id"],
+                thread_id=state["thread_id"],
+                agent_name="hitl_gate",
+                latency_ms=(time.perf_counter() - started) * 1000.0,
+                llm_result=None,
+                tool_metrics=StepToolMetrics(),
+                status="SUCCESS",
+            )
+        except Exception as exc:
+            _logger.warning(
+                "hitl_post_commit_telemetry_failed",
+                thread_id=state["thread_id"],
+                trace_id=state["trace_id"],
+                approval_id=approval_id,
+                error=str(exc),
+            )
         if emitter is not None:
-            await emitter(
-                AgentStreamEvent(
-                    event_type="run_resumed",
+            try:
+                await emitter(
+                    AgentStreamEvent(
+                        event_type="run_resumed",
+                        thread_id=state["thread_id"],
+                        trace_id=state["trace_id"],
+                        agent_name="hitl_gate",
+                        message=summary_msg,
+                        data={
+                            "approval_id": approval_id,
+                            "decision": decision.decision,
+                            "created_po_id": created_po_id,
+                        },
+                        timestamp=datetime.now(UTC).isoformat(),
+                    )
+                )
+            except Exception as exc:
+                _logger.warning(
+                    "hitl_post_commit_emitter_failed",
                     thread_id=state["thread_id"],
                     trace_id=state["trace_id"],
-                    agent_name="hitl_gate",
-                    message=summary_msg,
-                    data={
-                        "approval_id": approval_id,
-                        "decision": decision.decision,
-                        "created_po_id": created_po_id,
-                    },
-                    timestamp=datetime.now(UTC).isoformat(),
+                    approval_id=approval_id,
+                    error=str(exc),
                 )
-            )
         return {
             "active_agent": "hitl_gate",
             "hitl_decision": decision.decision,

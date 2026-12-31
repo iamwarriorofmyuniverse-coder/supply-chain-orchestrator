@@ -4,6 +4,8 @@ import asyncio
 import json
 import shutil
 import sqlite3
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import aiosqlite
@@ -22,7 +24,8 @@ from agents.mcp_client import (
     build_stdio_server_targets,
     unwrap_duplicate_pending_error,
 )
-from agents.runner import resume_approval_run, start_audit_run
+from agents.runner import ThreadLockRegistry, resume_approval_run, start_audit_run
+from api.event_bus import RunEventBus
 from api.main import create_app
 from mcp_servers.inventory_mcp import mcp as inventory_server
 from mcp_servers.policy_mcp import mcp as policy_server
@@ -36,7 +39,7 @@ from shared.exceptions import (
     RecordNotFoundError,
 )
 from shared.logging import configure_logging, redact_sensitive_fields
-from shared.schemas.orchestrator import ApprovalDecisionRequest
+from shared.schemas.orchestrator import AgentStreamEvent, ApprovalDecisionRequest
 
 
 class _StubLLMAdapter:
@@ -581,20 +584,19 @@ async def test_hitl_concurrent_approve_and_reject_atomic(
     router = LLMRouter(primary=_StubLLMAdapter(), allow_deterministic_fallback=False)
     app = create_app(settings, mcp_bridge=bridge, llm_router=router)
 
-    real_apply = hitl_gate_module._apply_hitl_decision
     barrier = asyncio.Barrier(2)
 
-    async def _synchronized_apply(
-        db_path: Path,
-        *,
-        approval_id: str,
-        decision: ApprovalDecisionRequest,
-    ) -> str | None:
-        # Guarantee both requests pass snapshot validation and collide at SQLite BEGIN IMMEDIATE
-        await barrier.wait()
-        return await real_apply(db_path, approval_id=approval_id, decision=decision)
-
     async with app.router.lifespan_context(app):
+        runtime = app.state.runtime
+        real_acquire = runtime.resume_locks.acquire
+
+        @asynccontextmanager
+        async def _sync_acquire(tid: str) -> AsyncIterator[None]:
+            # Guarantee both requests collide at the per-thread resume lock entry point
+            await barrier.wait()
+            async with real_acquire(tid):
+                yield
+
         transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
             paused = await client.post(
@@ -606,7 +608,7 @@ async def test_hitl_concurrent_approve_and_reject_atomic(
             thread_id = paused.json()["thread_id"]
             approval_id = paused.json()["pending_approval_id"]
 
-            monkeypatch.setattr(hitl_gate_module, "_apply_hitl_decision", _synchronized_apply)
+            monkeypatch.setattr(runtime.resume_locks, "acquire", _sync_acquire)
             resp_approve, resp_reject = await asyncio.gather(
                 client.post(
                     f"/api/v1/approvals/{thread_id}/decision",
@@ -617,7 +619,7 @@ async def test_hitl_concurrent_approve_and_reject_atomic(
                     json={"decision": "REJECTED", "reviewer_id": "rejector_1"},
                 ),
             )
-            monkeypatch.setattr(hitl_gate_module, "_apply_hitl_decision", real_apply)
+            monkeypatch.setattr(runtime.resume_locks, "acquire", real_acquire)
 
             responses = [resp_approve, resp_reject]
             statuses = sorted(r.status_code for r in responses)
@@ -699,19 +701,18 @@ async def test_hitl_concurrent_double_approve_creates_single_po(
     router = LLMRouter(primary=_StubLLMAdapter(), allow_deterministic_fallback=False)
     app = create_app(settings, mcp_bridge=bridge, llm_router=router)
 
-    real_apply = hitl_gate_module._apply_hitl_decision
     barrier = asyncio.Barrier(2)
 
-    async def _synchronized_apply(
-        db_path: Path,
-        *,
-        approval_id: str,
-        decision: ApprovalDecisionRequest,
-    ) -> str | None:
-        await barrier.wait()
-        return await real_apply(db_path, approval_id=approval_id, decision=decision)
-
     async with app.router.lifespan_context(app):
+        runtime = app.state.runtime
+        real_acquire = runtime.resume_locks.acquire
+
+        @asynccontextmanager
+        async def _sync_acquire(tid: str) -> AsyncIterator[None]:
+            await barrier.wait()
+            async with real_acquire(tid):
+                yield
+
         transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
             paused = await client.post(
@@ -723,7 +724,7 @@ async def test_hitl_concurrent_double_approve_creates_single_po(
             thread_id = paused.json()["thread_id"]
             approval_id = paused.json()["pending_approval_id"]
 
-            monkeypatch.setattr(hitl_gate_module, "_apply_hitl_decision", _synchronized_apply)
+            monkeypatch.setattr(runtime.resume_locks, "acquire", _sync_acquire)
             resp_a, resp_b = await asyncio.gather(
                 client.post(
                     f"/api/v1/approvals/{thread_id}/decision",
@@ -734,7 +735,7 @@ async def test_hitl_concurrent_double_approve_creates_single_po(
                     json={"decision": "APPROVED", "reviewer_id": "manager_beta"},
                 ),
             )
-            monkeypatch.setattr(hitl_gate_module, "_apply_hitl_decision", real_apply)
+            monkeypatch.setattr(runtime.resume_locks, "acquire", real_acquire)
 
             responses = [resp_a, resp_b]
             assert sorted(r.status_code for r in responses) == [200, 409]
@@ -862,5 +863,486 @@ async def test_apply_hitl_decision_rejects_stale_and_rolls_back_on_db_failure(
             async with conn.execute("SELECT COUNT(*) FROM purchase_orders;") as cur:
                 row = await cur.fetchone()
                 assert row is not None and int(row[0]) == 15
+
+    get_settings.cache_clear()
+
+
+@pytest.mark.integration
+async def test_priority3_same_thread_concurrent_resumes_and_idempotent_sse(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = await _make_test_settings(tmp_path, monkeypatch)
+    bridge = MCPToolBridge({"inventory": inventory_server, "policy": policy_server})
+    router = LLMRouter(primary=_StubLLMAdapter(), allow_deterministic_fallback=False)
+    app = create_app(settings, mcp_bridge=bridge, llm_router=router)
+    barrier = asyncio.Barrier(2)
+    resume_ainvoke_calls = 0
+
+    async with app.router.lifespan_context(app):
+        runtime = app.state.runtime
+        real_acquire = runtime.resume_locks.acquire
+        real_ainvoke = runtime.graph.ainvoke
+
+        @asynccontextmanager
+        async def _sync_acquire(tid: str) -> AsyncIterator[None]:
+            await barrier.wait()
+            async with real_acquire(tid):
+                yield
+
+        async def _counting_ainvoke(*args: object, **kwargs: object) -> object:
+            nonlocal resume_ainvoke_calls
+            resume_ainvoke_calls += 1
+            return await real_ainvoke(*args, **kwargs)
+
+        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            paused = await client.post(
+                "/api/v1/audits",
+                params={"wait": "true"},
+                json={"prompt": "Audit IGBT for lock test", "sku_id": "SKU-IGBT-102"},
+            )
+            assert paused.status_code == 200
+            thread_id = paused.json()["thread_id"]
+            approval_id = paused.json()["pending_approval_id"]
+
+            async with aiosqlite.connect(str(settings.database_path)) as conn:
+                async with conn.execute(
+                    "SELECT summary_json FROM workflow_runs WHERE thread_id = ?;", (thread_id,)
+                ) as cur:
+                    summary_before = await cur.fetchone()
+                    assert summary_before is not None and summary_before[0] is not None
+
+            monkeypatch.setattr(runtime.resume_locks, "acquire", _sync_acquire)
+            monkeypatch.setattr(runtime.graph, "ainvoke", _counting_ainvoke)
+            r1, r2 = await asyncio.gather(
+                client.post(
+                    f"/api/v1/approvals/{thread_id}/decision",
+                    json={"decision": "APPROVED", "reviewer_id": "reviewer_one"},
+                ),
+                client.post(
+                    f"/api/v1/approvals/{thread_id}/decision",
+                    json={"decision": "REJECTED", "reviewer_id": "reviewer_two"},
+                ),
+            )
+            monkeypatch.setattr(runtime.resume_locks, "acquire", real_acquire)
+            monkeypatch.setattr(runtime.graph, "ainvoke", real_ainvoke)
+
+            assert sorted(r.status_code for r in (r1, r2)) == [200, 409]
+            assert resume_ainvoke_calls == 1
+            assert runtime.resume_locks._locks == {}
+
+            # Verify summary_json was preserved intact across atomic workflow_runs transition
+            async with aiosqlite.connect(str(settings.database_path)) as conn:
+                async with conn.execute(
+                    "SELECT summary_json FROM workflow_runs WHERE thread_id = ?;", (thread_id,)
+                ) as cur:
+                    summary_after = await cur.fetchone()
+                    assert summary_after == summary_before
+
+            # Idempotent run_completed: duplicate publish is dropped cleanly
+            dup_event = AgentStreamEvent(
+                event_type="run_completed",
+                thread_id=thread_id,
+                trace_id="TRC-DUP",
+                agent_name="orchestrator",
+                message="Duplicate completion",
+                timestamp="2026-12-31T00:00:00Z",
+            )
+            await runtime.event_bus.publish(dup_event)
+            await runtime.event_bus.publish(dup_event)
+            completed_events = [
+                ev
+                for ev in runtime.event_bus._history[thread_id]
+                if ev.event_type == "run_completed"
+            ]
+            assert len(completed_events) == 1
+
+            # Standalone RunEventBus also deduplicates run_completed for subscribers
+            bus = RunEventBus()
+            await bus.publish(dup_event)
+            await bus.publish(dup_event)
+            assert len(bus._history[thread_id]) == 1
+
+            # FAILED workflow reports current_status='FAILED' even if draft is still PENDING_APPROVAL
+            failed_thread = "THR-FAILED-TEST"
+            async with aiosqlite.connect(str(settings.database_path)) as conn:
+                await conn.execute(
+                    """
+                    UPDATE pending_approvals
+                    SET status = 'PENDING_APPROVAL', reviewed_at = NULL, reviewer_id = NULL
+                    WHERE approval_id = ?;
+                    """,
+                    (approval_id,),
+                )
+                await conn.execute(
+                    """
+                    INSERT INTO workflow_runs (
+                        thread_id, trace_id, trigger_prompt, target_sku_id, status,
+                        active_agent, approval_id, summary_json, created_at, updated_at
+                    ) VALUES (?, 'TRC-F', 'Failed run', 'SKU-IGBT-102', 'FAILED',
+                              'error', ?, NULL, '2026-12-31T00:00:00Z', '2026-12-31T00:00:00Z');
+                    """,
+                    (failed_thread, approval_id),
+                )
+                await conn.commit()
+
+            failed_resp = await client.post(
+                f"/api/v1/approvals/{failed_thread}/decision",
+                json={"decision": "APPROVED", "reviewer_id": "reviewer_one"},
+            )
+            assert failed_resp.status_code == 409
+            failed_body = failed_resp.json()
+            assert failed_body["code"] == "APPROVAL_ALREADY_PROCESSED"
+            assert failed_body["details"]["current_status"] == "FAILED"
+
+    get_settings.cache_clear()
+
+
+@pytest.mark.unit
+async def test_priority3_post_commit_failures_non_fatal_and_db_consistent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = await _make_test_settings(tmp_path, monkeypatch)
+    bridge = MCPToolBridge({"inventory": inventory_server, "policy": policy_server})
+    router = LLMRouter(primary=_StubLLMAdapter(), allow_deterministic_fallback=False)
+    app = create_app(settings, mcp_bridge=bridge, llm_router=router)
+
+    async def _boom_telemetry(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("telemetry disk failure")
+
+    async def _boom_emitter(_event: AgentStreamEvent) -> None:
+        raise RuntimeError("sse broker down")
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            paused = await client.post(
+                "/api/v1/audits",
+                params={"wait": "true"},
+                json={"prompt": "Audit IGBT for post-commit test", "sku_id": "SKU-IGBT-102"},
+            )
+            assert paused.status_code == 200
+            thread_id = paused.json()["thread_id"]
+            approval_id = paused.json()["pending_approval_id"]
+
+            monkeypatch.setattr(hitl_gate_module, "record_agent_telemetry", _boom_telemetry)
+            monkeypatch.setattr(app.state.runtime.event_bus, "publish", _boom_emitter)
+
+            resp = await client.post(
+                f"/api/v1/approvals/{thread_id}/decision",
+                json={"decision": "APPROVED", "reviewer_id": "ops_lead"},
+            )
+            assert resp.status_code == 200
+            assert resp.json()["status"] == "COMPLETED"
+
+            async with aiosqlite.connect(str(settings.database_path)) as conn:
+                async with conn.execute(
+                    "SELECT status, reviewer_id FROM pending_approvals WHERE approval_id = ?;",
+                    (approval_id,),
+                ) as cur:
+                    assert await cur.fetchone() == ("APPROVED", "ops_lead")
+                async with conn.execute("SELECT COUNT(*) FROM purchase_orders;") as cur:
+                    row = await cur.fetchone()
+                    assert row is not None and int(row[0]) == 15
+                async with conn.execute(
+                    "SELECT status FROM workflow_runs WHERE thread_id = ?;", (thread_id,)
+                ) as cur:
+                    assert await cur.fetchone() == ("COMPLETED",)
+
+    get_settings.cache_clear()
+
+
+@pytest.mark.integration
+async def test_priority3_checkpoint_persistence_failure_prevents_double_po(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = await _make_test_settings(tmp_path, monkeypatch)
+    bridge = MCPToolBridge({"inventory": inventory_server, "policy": policy_server})
+    router = LLMRouter(primary=_StubLLMAdapter(), allow_deterministic_fallback=False)
+    app = create_app(settings, mcp_bridge=bridge, llm_router=router)
+
+    async with app.router.lifespan_context(app):
+        runtime = app.state.runtime
+        checkpointer = runtime.graph.checkpointer
+        real_aput = checkpointer.aput
+
+        async def _fail_aput(*_args: object, **_kwargs: object) -> object:
+            raise RuntimeError("checkpoint persistence failed")
+
+        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            paused = await client.post(
+                "/api/v1/audits",
+                params={"wait": "true"},
+                json={"prompt": "Audit IGBT for checkpoint fault", "sku_id": "SKU-IGBT-102"},
+            )
+            assert paused.status_code == 200
+            thread_id = paused.json()["thread_id"]
+            approval_id = paused.json()["pending_approval_id"]
+
+            monkeypatch.setattr(checkpointer, "aput", _fail_aput)
+            failed = await client.post(
+                f"/api/v1/approvals/{thread_id}/decision",
+                json={"decision": "APPROVED", "reviewer_id": "ops_lead"},
+            )
+            assert failed.status_code == 500
+            monkeypatch.setattr(checkpointer, "aput", real_aput)
+
+            # enterprise.db stays mutually consistent even though checkpoint write failed
+            async with aiosqlite.connect(str(settings.database_path)) as conn:
+                async with conn.execute(
+                    "SELECT status FROM pending_approvals WHERE approval_id = ?;", (approval_id,)
+                ) as cur:
+                    assert await cur.fetchone() == ("APPROVED",)
+                async with conn.execute(
+                    "SELECT status FROM workflow_runs WHERE thread_id = ?;", (thread_id,)
+                ) as cur:
+                    assert await cur.fetchone() == ("COMPLETED",)
+                async with conn.execute("SELECT COUNT(*) FROM purchase_orders;") as cur:
+                    row = await cur.fetchone()
+                    assert row is not None and int(row[0]) == 15
+
+            # Snapshot must not expose stale hitl_interrupt_payload after enterprise.db completion
+            snapshot_resp = await client.get(f"/api/v1/audits/{thread_id}")
+            assert snapshot_resp.status_code == 200
+            snapshot_body = snapshot_resp.json()
+            assert snapshot_body["status"] == "COMPLETED"
+            assert snapshot_body["hitl_interrupt_payload"] is None
+
+            # Retry is blocked with HTTP 409 — zero duplicate PO
+            retry = await client.post(
+                f"/api/v1/approvals/{thread_id}/decision",
+                json={"decision": "APPROVED", "reviewer_id": "ops_retry"},
+            )
+            assert retry.status_code == 409
+            assert retry.json()["code"] == "APPROVAL_ALREADY_PROCESSED"
+            assert retry.json()["details"]["current_status"] == "APPROVED"
+
+    get_settings.cache_clear()
+
+
+@pytest.mark.unit
+async def test_priority3_workflow_status_update_failure_rolls_back_all(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = await _make_test_settings(tmp_path, monkeypatch)
+    bridge = MCPToolBridge({"inventory": inventory_server, "policy": policy_server})
+    router = LLMRouter(primary=_StubLLMAdapter(), allow_deterministic_fallback=False)
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db_path)) as cp:
+        graph = build_supply_chain_graph(
+            checkpointer=cp,
+            mcp_bridge=bridge,
+            llm_router=router,
+            db_path=settings.database_path,
+        )
+        paused = await start_audit_run(
+            graph=graph,
+            mcp_bridge=bridge,
+            db_path=settings.database_path,
+            prompt="Audit MCU for workflow_runs rollback",
+            sku_id="SKU-MCU-101",
+        )
+        assert paused.pending_approval_id is not None
+
+        # Force workflow_runs UPDATE to abort inside the transaction
+        async with aiosqlite.connect(str(settings.database_path)) as conn:
+            await conn.execute(
+                """
+                CREATE TRIGGER fail_workflow_update
+                BEFORE UPDATE ON workflow_runs
+                BEGIN
+                    SELECT RAISE(ABORT, 'simulated workflow_runs failure');
+                END;
+                """
+            )
+            await conn.commit()
+
+        with pytest.raises(sqlite3.IntegrityError, match="simulated workflow_runs failure"):
+            await hitl_gate_module._apply_hitl_decision(
+                settings.database_path,
+                approval_id=paused.pending_approval_id,
+                decision=ApprovalDecisionRequest(decision="APPROVED", reviewer_id="vp_ops"),
+                thread_id=paused.thread_id,
+            )
+
+        # ALL THREE tables remain rolled back cleanly
+        async with aiosqlite.connect(str(settings.database_path)) as conn:
+            async with conn.execute(
+                "SELECT status, reviewer_id, reviewed_at FROM pending_approvals WHERE approval_id = ?;",
+                (paused.pending_approval_id,),
+            ) as cur:
+                assert await cur.fetchone() == ("PENDING_APPROVAL", None, None)
+            async with conn.execute("SELECT COUNT(*) FROM purchase_orders;") as cur:
+                row = await cur.fetchone()
+                assert row is not None and int(row[0]) == 14
+            async with conn.execute(
+                "SELECT status FROM workflow_runs WHERE thread_id = ?;", (paused.thread_id,)
+            ) as cur:
+                assert await cur.fetchone() == ("AWAITING_APPROVAL",)
+
+            # Also verify direct SQLite BEGIN IMMEDIATE race (bypassing resume lock)
+            await conn.execute("DROP TRIGGER fail_workflow_update;")
+            await conn.commit()
+
+        barrier = asyncio.Barrier(2)
+
+        async def _direct_race(dec: ApprovalDecisionRequest) -> str | None:
+            await barrier.wait()
+            return await hitl_gate_module._apply_hitl_decision(
+                settings.database_path,
+                approval_id=paused.pending_approval_id or "",
+                decision=dec,
+                thread_id=paused.thread_id,
+            )
+
+        outcomes = await asyncio.gather(
+            _direct_race(ApprovalDecisionRequest(decision="APPROVED", reviewer_id="direct_a")),
+            _direct_race(ApprovalDecisionRequest(decision="REJECTED", reviewer_id="direct_b")),
+            return_exceptions=True,
+        )
+        assert sum(not isinstance(o, BaseException) for o in outcomes) == 1
+        assert sum(isinstance(o, ApprovalConflictError) for o in outcomes) == 1
+
+    get_settings.cache_clear()
+
+
+@pytest.mark.integration
+async def test_priority3_independent_threads_resume_concurrently(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = await _make_test_settings(tmp_path, monkeypatch)
+    bridge = MCPToolBridge({"inventory": inventory_server, "policy": policy_server})
+    router = LLMRouter(primary=_StubLLMAdapter(), allow_deterministic_fallback=False)
+    app = create_app(settings, mcp_bridge=bridge, llm_router=router)
+
+    real_apply = hitl_gate_module._apply_hitl_decision
+    barrier = asyncio.Barrier(2)
+
+    async def _sync_independent_threads(
+        db_path: Path,
+        *,
+        approval_id: str,
+        decision: ApprovalDecisionRequest,
+        thread_id: str | None = None,
+    ) -> str | None:
+        # Both distinct threads must enter _apply_hitl_decision simultaneously without blocking each other
+        await asyncio.wait_for(barrier.wait(), timeout=10.0)
+        return await real_apply(
+            db_path, approval_id=approval_id, decision=decision, thread_id=thread_id
+        )
+
+    async with app.router.lifespan_context(app):
+        runtime = app.state.runtime
+        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            paused_a = await client.post(
+                "/api/v1/audits",
+                params={"wait": "true"},
+                json={"prompt": "Audit IGBT independent A", "sku_id": "SKU-IGBT-102"},
+            )
+            paused_b = await client.post(
+                "/api/v1/audits",
+                params={"wait": "true"},
+                json={"prompt": "Audit MCU independent B", "sku_id": "SKU-MCU-101"},
+            )
+            assert paused_a.status_code == 200
+            assert paused_b.status_code == 200
+            thread_a = paused_a.json()["thread_id"]
+            thread_b = paused_b.json()["thread_id"]
+            assert thread_a != thread_b
+
+            monkeypatch.setattr(hitl_gate_module, "_apply_hitl_decision", _sync_independent_threads)
+            resp_a, resp_b = await asyncio.gather(
+                client.post(
+                    f"/api/v1/approvals/{thread_a}/decision",
+                    json={"decision": "APPROVED", "reviewer_id": "mgr_a"},
+                ),
+                client.post(
+                    f"/api/v1/approvals/{thread_b}/decision",
+                    json={"decision": "APPROVED", "reviewer_id": "mgr_b"},
+                ),
+            )
+            monkeypatch.setattr(hitl_gate_module, "_apply_hitl_decision", real_apply)
+
+            assert resp_a.status_code == 200 and resp_a.json()["status"] == "COMPLETED"
+            assert resp_b.status_code == 200 and resp_b.json()["status"] == "COMPLETED"
+            assert runtime.resume_locks._locks == {}
+
+            async with aiosqlite.connect(str(settings.database_path)) as conn:
+                async with conn.execute("SELECT COUNT(*) FROM purchase_orders;") as cur:
+                    row = await cur.fetchone()
+                    assert row is not None and int(row[0]) == 16
+
+    # Sanity-check exported ThreadLockRegistry cleans up idle entries directly
+    reg = ThreadLockRegistry()
+    async with reg.acquire("THR-SOLO"):
+        assert "THR-SOLO" in reg._locks
+    assert reg._locks == {}
+
+    get_settings.cache_clear()
+
+
+@pytest.mark.unit
+async def test_priority3_1_snapshot_hides_stale_interrupt_for_non_awaiting_states(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agents.run_store import get_run_snapshot
+
+    settings = await _make_test_settings(tmp_path, monkeypatch)
+    bridge = MCPToolBridge({"inventory": inventory_server, "policy": policy_server})
+    router = LLMRouter(primary=_StubLLMAdapter(), allow_deterministic_fallback=False)
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db_path)) as cp:
+        graph = build_supply_chain_graph(
+            checkpointer=cp,
+            mcp_bridge=bridge,
+            llm_router=router,
+            db_path=settings.database_path,
+        )
+        paused = await start_audit_run(
+            graph=graph,
+            mcp_bridge=bridge,
+            db_path=settings.database_path,
+            prompt="Audit IGBT for stale snapshot regression",
+            sku_id="SKU-IGBT-102",
+        )
+        assert paused.status == "AWAITING_APPROVAL"
+        assert paused.hitl_interrupt_payload is not None
+        expected_approval_id = paused.hitl_interrupt_payload.approval_id
+
+        # While checkpoints.db still holds the interrupt, non-awaiting statuses must hide it
+        for non_awaiting in ("COMPLETED", "REJECTED", "FAILED", "RUNNING"):
+            async with aiosqlite.connect(str(settings.database_path)) as conn:
+                await conn.execute(
+                    "UPDATE workflow_runs SET status = ? WHERE thread_id = ?;",
+                    (non_awaiting, paused.thread_id),
+                )
+                await conn.commit()
+            snap = await get_run_snapshot(
+                graph=graph, db_path=settings.database_path, thread_id=paused.thread_id
+            )
+            assert snap.status == non_awaiting
+            assert snap.hitl_interrupt_payload is None
+
+        # Restoring AWAITING_APPROVAL preserves the real interrupt payload intact
+        async with aiosqlite.connect(str(settings.database_path)) as conn:
+            await conn.execute(
+                "UPDATE workflow_runs SET status = 'AWAITING_APPROVAL' WHERE thread_id = ?;",
+                (paused.thread_id,),
+            )
+            await conn.commit()
+        restored = await get_run_snapshot(
+            graph=graph, db_path=settings.database_path, thread_id=paused.thread_id
+        )
+        assert restored.status == "AWAITING_APPROVAL"
+        assert restored.hitl_interrupt_payload is not None
+        assert restored.hitl_interrupt_payload.approval_id == expected_approval_id
 
     get_settings.cache_clear()

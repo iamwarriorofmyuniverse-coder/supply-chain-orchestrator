@@ -165,4 +165,5 @@ async def submit_hitl_decision(
         thread_id=thread_id,
         decision=payload,
         emitter=runtime.event_bus.publish,
+        lock_registry=runtime.resume_locks,
     )

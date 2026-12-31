@@ -8,6 +8,7 @@ from fastapi import Request
 
 from agents.llm.router import LLMRouter
 from agents.mcp_client import MCPToolBridge
+from agents.runner import ThreadLockRegistry
 from api.event_bus import RunEventBus
 from shared.config import Settings
 
@@ -23,6 +24,7 @@ class AppRuntime:
     graph: Any
     ollama_health_fn: Any
     gemini_configured: bool
+    resume_locks: ThreadLockRegistry = field(default_factory=ThreadLockRegistry)
     background_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
 
 

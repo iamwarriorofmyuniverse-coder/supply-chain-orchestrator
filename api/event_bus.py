@@ -13,9 +13,14 @@ class RunEventBus:
     def __init__(self) -> None:
         self._history: dict[str, list[AgentStreamEvent]] = defaultdict(list)
         self._subscribers: dict[str, list[asyncio.Queue[AgentStreamEvent]]] = defaultdict(list)
+        self._completed_threads: set[str] = set()
 
     async def publish(self, event: AgentStreamEvent) -> None:
         """Append event to thread history and notify all active SSE queues."""
+        if event.event_type == "run_completed":
+            if event.thread_id in self._completed_threads:
+                return
+            self._completed_threads.add(event.thread_id)
         self._history[event.thread_id].append(event)
         for queue in list(self._subscribers.get(event.thread_id, [])):
             await queue.put(event)
