@@ -5,12 +5,15 @@ import os
 import sqlite3
 import sys
 from pathlib import Path
+from typing import Any
 
 import aiosqlite
 import pytest
 from mcp import Client, ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+import agents.mcp_client as mcp_client_module
+from agents.mcp_client import MCPToolBridge, StepToolMetrics
 from mcp_servers.inventory_mcp import mcp as inventory_server
 from mcp_servers.orders_service import create_pending_po_draft
 from mcp_servers.policy_mcp import mcp as policy_server
@@ -631,3 +634,282 @@ async def test_migration_preserves_existing_duplicates_and_raises(
         async with conn.execute("SELECT COUNT(*) FROM pending_approvals;") as cur:
             row = await cur.fetchone()
             assert row is not None and int(row[0]) == 2
+
+
+class _TrackedClient:
+    """Thin wrapper around mcp.Client recording lifecycle events for isolation tests."""
+
+    def __init__(self, target: Any, *, log: list[tuple[str, int, Any]]) -> None:
+        self._inner = Client(target)
+        self._log = log
+        self._target = target
+        self.closed = False
+        self.calls: list[str] = []
+
+    async def __aenter__(self) -> "_TrackedClient":
+        await self._inner.__aenter__()
+        self._log.append(("enter", id(self), self._target))
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+        try:
+            return await self._inner.__aexit__(exc_type, exc, tb)
+        finally:
+            self.closed = True
+            self._log.append(("exit", id(self), self._target))
+
+    async def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> Any:
+        self.calls.append(tool_name)
+        return await self._inner.call_tool(tool_name, arguments)
+
+
+@pytest.mark.unit
+async def test_mcp_bridge_isolates_concurrent_sessions_and_no_ephemeral_spawns(
+    seeded_env: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lifecycle_log: list[tuple[str, int, Any]] = []
+    created_clients: list[_TrackedClient] = []
+
+    def _client_factory(target: Any) -> _TrackedClient:
+        tracked = _TrackedClient(target, log=lifecycle_log)
+        created_clients.append(tracked)
+        return tracked
+
+    monkeypatch.setattr(mcp_client_module, "Client", _client_factory)
+
+    bridge = MCPToolBridge({"inventory": inventory_server, "policy": policy_server})
+    a_entered = asyncio.Event()
+    b_entered = asyncio.Event()
+    b_release = asyncio.Event()
+    b_exited = asyncio.Event()
+
+    snapshot_a_before: dict[str, _TrackedClient] = {}
+    snapshot_a_after: dict[str, _TrackedClient] = {}
+    snapshot_b: dict[str, _TrackedClient] = {}
+    results_a: list[dict[str, Any]] = []
+
+    async def run_a() -> None:
+        async with bridge.open_sessions():
+            clients = bridge._active_clients.get()
+            assert clients is not None
+            for k, v in clients.items():
+                assert isinstance(v, _TrackedClient)
+                snapshot_a_before[k] = v
+            a_entered.set()
+
+            # Wait until Run B has opened its own sessions
+            await b_entered.wait()
+            res1 = await bridge.call_tool(
+                "inventory",
+                "check_stock_levels",
+                {"sku_id": "SKU-MCU-101"},
+                metrics=StepToolMetrics(),
+                thread_id="THR-A",
+                trace_id="TRC-A",
+                agent_name="auditor",
+            )
+            results_a.append(res1)
+
+            # Allow Run B to exit and wait until it has completely torn down
+            b_release.set()
+            await b_exited.wait()
+
+            clients_after = bridge._active_clients.get()
+            assert clients_after is not None
+            for k, v in clients_after.items():
+                assert isinstance(v, _TrackedClient)
+                snapshot_a_after[k] = v
+
+            # Run A must keep calling its own live sessions after Run B exited
+            res2 = await bridge.call_tool(
+                "policy",
+                "search_company_policies",
+                {"query": "procurement", "top_k": 1},
+                metrics=StepToolMetrics(),
+                thread_id="THR-A",
+                trace_id="TRC-A",
+                agent_name="compliance",
+            )
+            results_a.append(res2)
+
+    async def run_b() -> None:
+        await a_entered.wait()
+        async with bridge.open_sessions():
+            clients = bridge._active_clients.get()
+            assert clients is not None
+            for k, v in clients.items():
+                assert isinstance(v, _TrackedClient)
+                snapshot_b[k] = v
+            b_entered.set()
+
+            await bridge.call_tool(
+                "inventory",
+                "check_stock_levels",
+                {"sku_id": "SKU-IGBT-102"},
+                metrics=StepToolMetrics(),
+                thread_id="THR-B",
+                trace_id="TRC-B",
+                agent_name="auditor",
+            )
+            await b_release.wait()
+        b_exited.set()
+
+    await asyncio.gather(run_a(), run_b())
+
+    # A. Separate client dictionaries and distinct client instances per run
+    assert set(snapshot_a_before.keys()) == {"inventory", "policy"}
+    assert set(snapshot_b.keys()) == {"inventory", "policy"}
+    assert snapshot_a_before["inventory"] is not snapshot_b["inventory"]
+    assert snapshot_a_before["policy"] is not snapshot_b["policy"]
+
+    # B. Run B exiting did not invalidate or replace Run A's active sessions
+    assert snapshot_a_after["inventory"] is snapshot_a_before["inventory"]
+    assert snapshot_a_after["policy"] is snapshot_a_before["policy"]
+
+    # C. Run A succeeded before and after Run B exited
+    assert len(results_a) == 2
+    assert results_a[0]["items"][0]["sku_id"] == "SKU-MCU-101"
+    assert results_a[1]["total_hits"] >= 1
+
+    # E. Exactly 2 clients per run (4 total) — zero ephemeral fallback spawns
+    assert len(created_clients) == 4
+    assert all(c.closed for c in created_clients)
+    assert snapshot_a_before["inventory"].calls == ["check_stock_levels"]
+    assert snapshot_a_before["policy"].calls == ["search_company_policies"]
+    assert snapshot_b["inventory"].calls == ["check_stock_levels"]
+    assert bridge._active_clients.get() is None
+
+
+@pytest.mark.unit
+async def test_mcp_bridge_cancellation_nested_scopes_and_fallback(
+    seeded_env: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lifecycle_log: list[tuple[str, int, Any]] = []
+    created_clients: list[_TrackedClient] = []
+
+    def _client_factory(target: Any) -> _TrackedClient:
+        tracked = _TrackedClient(target, log=lifecycle_log)
+        created_clients.append(tracked)
+        return tracked
+
+    monkeypatch.setattr(mcp_client_module, "Client", _client_factory)
+
+    bridge = MCPToolBridge({"inventory": inventory_server, "policy": policy_server})
+    other_bridge = MCPToolBridge({"inventory": inventory_server})
+
+    a_entered = asyncio.Event()
+    b_entered = asyncio.Event()
+    b_hold = asyncio.Event()
+    b_cancelled = asyncio.Event()
+
+    inv_a: _TrackedClient | None = None
+    inv_b: _TrackedClient | None = None
+
+    async def run_a() -> dict[str, Any]:
+        nonlocal inv_a
+        async with bridge.open_sessions():
+            clients_a = bridge._active_clients.get()
+            assert clients_a is not None
+            assert isinstance(clients_a["inventory"], _TrackedClient)
+            inv_a = clients_a["inventory"]
+            a_entered.set()
+
+            await b_entered.wait()
+            await b_cancelled.wait()
+
+            # ContextVar must still hold Run A's untouched client after Run B was cancelled
+            clients_still_a = bridge._active_clients.get()
+            assert clients_still_a is not None
+            assert clients_still_a["inventory"] is inv_a
+            return await bridge.call_tool(
+                "inventory",
+                "check_stock_levels",
+                {"sku_id": "SKU-MCU-101"},
+                metrics=StepToolMetrics(),
+                thread_id="THR-A",
+                trace_id="TRC-A",
+                agent_name="auditor",
+            )
+
+    async def run_b() -> None:
+        nonlocal inv_b
+        await a_entered.wait()
+        async with bridge.open_sessions():
+            clients_b = bridge._active_clients.get()
+            assert clients_b is not None
+            assert isinstance(clients_b["inventory"], _TrackedClient)
+            inv_b = clients_b["inventory"]
+            b_entered.set()
+            await b_hold.wait()
+
+    task_a = asyncio.create_task(run_a())
+    task_b = asyncio.create_task(run_b())
+    await b_entered.wait()
+
+    # D. Cancel Run B while Run A stays active
+    task_b.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task_b
+    b_cancelled.set()
+
+    res_a = await task_a
+    assert res_a["items"][0]["sku_id"] == "SKU-MCU-101"
+    assert inv_a is not None and inv_b is not None
+    assert inv_a is not inv_b
+    assert inv_b.closed
+    assert inv_a.closed
+    assert inv_a.calls == ["check_stock_levels"]
+    assert len(created_clients) == 4  # zero ephemeral fallback spawns during concurrent cancel
+
+    # Nested scopes and separate bridge instances restore cleanly even across exceptions
+    async with bridge.open_sessions():
+        outer = bridge._active_clients.get()
+        assert outer is not None
+        assert other_bridge._active_clients.get() is None
+
+        inner_inv: _TrackedClient | None = None
+        with pytest.raises((RuntimeError, BaseExceptionGroup)) as inner_exc_info:
+            async with bridge.open_sessions():
+                inner = bridge._active_clients.get()
+                assert inner is not None
+                assert isinstance(inner["inventory"], _TrackedClient)
+                inner_inv = inner["inventory"]
+                assert inner_inv is not outer["inventory"]
+                raise RuntimeError("inner boom")
+
+        leaves: list[BaseException] = []
+        stack: list[BaseException] = [inner_exc_info.value]
+        while stack:
+            current = stack.pop()
+            if isinstance(current, BaseExceptionGroup):
+                stack.extend(current.exceptions)
+            else:
+                leaves.append(current)
+        assert any(isinstance(e, RuntimeError) and "inner boom" in str(e) for e in leaves)
+
+        restored = bridge._active_clients.get()
+        assert restored is outer
+        outer_inv = outer["inventory"]
+        assert inner_inv is not None
+        assert isinstance(outer_inv, _TrackedClient)
+        assert inner_inv.closed
+        assert not outer_inv.closed
+
+    assert bridge._active_clients.get() is None
+
+    # Ephemeral client fallback still works outside open_sessions()
+    count_before = len(created_clients)
+    fallback_res = await bridge.call_tool(
+        "inventory",
+        "check_stock_levels",
+        {"sku_id": "SKU-MCU-101"},
+        metrics=StepToolMetrics(),
+        thread_id="THR-FB",
+        trace_id="TRC-FB",
+        agent_name="auditor",
+    )
+    assert fallback_res["items"][0]["sku_id"] == "SKU-MCU-101"
+    assert len(created_clients) == count_before + 1
+    assert created_clients[-1].closed

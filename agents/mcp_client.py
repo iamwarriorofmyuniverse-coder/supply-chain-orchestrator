@@ -6,10 +6,12 @@ import re
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from mcp import Client, StdioServerParameters
 from mcp.server import MCPServer
@@ -136,22 +138,25 @@ class MCPToolBridge:
 
     def __init__(self, targets: Mapping[str, MCPServerTarget]) -> None:
         self._targets = dict(targets)
-        self._active_clients: dict[str, Client] = {}
+        self._active_clients: ContextVar[dict[str, Client] | None] = ContextVar(
+            f"mcp_active_clients_{uuid4().hex}",
+            default=None,
+        )
         self._logger = get_logger("agents.mcp_client")
 
     @asynccontextmanager
     async def open_sessions(self) -> AsyncIterator[None]:
-        """Keep MCP client sessions open for the duration of an orchestrator task."""
+        """Keep task-scoped MCP client sessions open for the duration of an orchestrator task."""
         async with AsyncExitStack() as stack:
             opened: dict[str, Client] = {}
             for key, target in self._targets.items():
                 client = await stack.enter_async_context(Client(target))
                 opened[key] = client
-            self._active_clients = opened
+            token = self._active_clients.set(opened)
             try:
                 yield
             finally:
-                self._active_clients = {}
+                self._active_clients.reset(token)
 
     async def call_tool(
         self,
@@ -174,7 +179,8 @@ class MCPToolBridge:
 
         metrics.total += 1
         try:
-            active_client = self._active_clients.get(server_key)
+            active_clients = self._active_clients.get()
+            active_client = active_clients.get(server_key) if active_clients is not None else None
             if active_client is not None:
                 result = await active_client.call_tool(tool_name, arguments)
             else:
