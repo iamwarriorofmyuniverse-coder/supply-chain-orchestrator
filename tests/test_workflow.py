@@ -7,6 +7,7 @@ import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import aiosqlite
 import httpx
@@ -24,6 +25,7 @@ from agents.mcp_client import (
     build_stdio_server_targets,
     unwrap_duplicate_pending_error,
 )
+from agents.recovery import reconcile_workflows
 from agents.runner import ThreadLockRegistry, resume_approval_run, start_audit_run
 from api.event_bus import RunEventBus
 from api.main import create_app
@@ -1344,5 +1346,506 @@ async def test_priority3_1_snapshot_hides_stale_interrupt_for_non_awaiting_state
         assert restored.status == "AWAITING_APPROVAL"
         assert restored.hitl_interrupt_payload is not None
         assert restored.hitl_interrupt_payload.approval_id == expected_approval_id
+
+    get_settings.cache_clear()
+
+
+@pytest.mark.integration
+async def test_priority4_restart_recovery_b3_b4_b1_and_disconnected_approvals(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = await _make_test_settings(tmp_path, monkeypatch)
+    bridge = MCPToolBridge({"inventory": inventory_server, "policy": policy_server})
+    router = LLMRouter(primary=_StubLLMAdapter(), allow_deterministic_fallback=False)
+
+    # Seed realistic pre-crash states before simulated FastAPI restart
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db_path)) as cp:
+        graph = build_supply_chain_graph(
+            checkpointer=cp,
+            mcp_bridge=bridge,
+            llm_router=router,
+            db_path=settings.database_path,
+        )
+        # B3: HITL interrupt committed in checkpoints.db, workflow_runs stuck RUNNING with NULL approval_id
+        b3 = await start_audit_run(
+            graph=graph,
+            mcp_bridge=bridge,
+            db_path=settings.database_path,
+            prompt="Audit IGBT B3 crash",
+            sku_id="SKU-IGBT-102",
+        )
+        assert b3.pending_approval_id is not None
+
+        # B4: Non-HITL completed in checkpoints.db, workflow_runs stuck RUNNING with NULL approval_id/summary
+        b4 = await start_audit_run(
+            graph=graph,
+            mcp_bridge=bridge,
+            db_path=settings.database_path,
+            prompt="Audit BLT B4 crash",
+            sku_id="SKU-BLT-113",
+        )
+        assert b4.pending_approval_id is not None
+        assert b4.mitigation_plan is not None
+
+        # Disconnected AWAITING_APPROVAL rows whose drafts are already APPROVED / REJECTED
+        disc_app = await start_audit_run(
+            graph=graph,
+            mcp_bridge=bridge,
+            db_path=settings.database_path,
+            prompt="Audit MCU disconnected approved",
+            sku_id="SKU-MCU-101",
+        )
+        disc_rej = await start_audit_run(
+            graph=graph,
+            mcp_bridge=bridge,
+            db_path=settings.database_path,
+            prompt="Audit BRG disconnected rejected",
+            sku_id="SKU-BRG-103",
+        )
+        assert disc_app.pending_approval_id is not None
+        assert disc_rej.pending_approval_id is not None
+
+    async with aiosqlite.connect(str(settings.database_path)) as conn:
+        await conn.execute(
+            """
+            UPDATE workflow_runs
+            SET status = 'RUNNING', active_agent = 'auditor', approval_id = NULL, summary_json = NULL
+            WHERE thread_id IN (?, ?);
+            """,
+            (b3.thread_id, b4.thread_id),
+        )
+        # B1: RUNNING row with no interrupt and no completed checkpoint state
+        await conn.execute(
+            """
+            INSERT INTO workflow_runs (
+                thread_id, trace_id, trigger_prompt, target_sku_id, status,
+                active_agent, approval_id, summary_json, created_at, updated_at
+            ) VALUES ('THR-B1-CRASH', 'TRC-B1', 'Interrupted mid-node', NULL, 'RUNNING',
+                      'auditor', NULL, NULL, '2026-12-31T00:00:00Z', '2026-12-31T00:00:00Z');
+            """
+        )
+        await conn.execute(
+            "UPDATE pending_approvals SET status = 'APPROVED' WHERE approval_id = ?;",
+            (disc_app.pending_approval_id,),
+        )
+        await conn.execute(
+            "UPDATE pending_approvals SET status = 'REJECTED' WHERE approval_id = ?;",
+            (disc_rej.pending_approval_id,),
+        )
+        await conn.commit()
+
+    # Simulated FastAPI restart runs reconcile_workflows() before yielding
+    app = create_app(settings, mcp_bridge=bridge, llm_router=router)
+    async with app.router.lifespan_context(app):
+        runtime = app.state.runtime
+        async with aiosqlite.connect(str(settings.database_path)) as conn:
+            async with conn.execute(
+                "SELECT status, approval_id, summary_json FROM workflow_runs WHERE thread_id = ?;",
+                (b3.thread_id,),
+            ) as cur:
+                b3_row = await cur.fetchone()
+                assert b3_row is not None
+                assert b3_row[0] == "AWAITING_APPROVAL"
+                assert b3_row[1] == b3.pending_approval_id
+                assert b3_row[2] is not None
+
+            async with conn.execute(
+                "SELECT status, approval_id, summary_json FROM workflow_runs WHERE thread_id = ?;",
+                (b4.thread_id,),
+            ) as cur:
+                b4_row = await cur.fetchone()
+                assert b4_row is not None
+                assert b4_row[0] == "COMPLETED"
+                assert b4_row[1] == b4.pending_approval_id
+                assert b4_row[2] is not None
+                assert json.loads(str(b4_row[2]))["approval_id"] == b4.pending_approval_id
+
+            async with conn.execute(
+                "SELECT status FROM workflow_runs WHERE thread_id = 'THR-B1-CRASH';"
+            ) as cur:
+                assert await cur.fetchone() == ("FAILED",)
+
+            async with conn.execute(
+                "SELECT status FROM workflow_runs WHERE thread_id = ?;", (disc_app.thread_id,)
+            ) as cur:
+                assert await cur.fetchone() == ("COMPLETED",)
+            async with conn.execute(
+                "SELECT status FROM workflow_runs WHERE thread_id = ?;", (disc_rej.thread_id,)
+            ) as cur:
+                assert await cur.fetchone() == ("REJECTED",)
+
+            # Reconciliation must NEVER create purchase orders
+            async with conn.execute("SELECT COUNT(*) FROM purchase_orders;") as cur:
+                po_row = await cur.fetchone()
+                assert po_row is not None and int(po_row[0]) == 14
+
+        # Second reconciliation pass is strictly idempotent (zero changes, zero events)
+        second_report = await reconcile_workflows(
+            graph=runtime.graph, db_path=settings.database_path
+        )
+        assert second_report.running_to_awaiting == 0
+        assert second_report.running_to_completed == 0
+        assert second_report.running_to_rejected == 0
+        assert second_report.running_to_failed == 0
+        assert second_report.awaiting_to_completed == 0
+        assert second_report.awaiting_to_rejected == 0
+        assert runtime.event_bus._history == {}
+
+        # Recovered B3 run can now be approved normally via HTTP
+        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            approve = await client.post(
+                f"/api/v1/approvals/{b3.thread_id}/decision",
+                json={"decision": "APPROVED", "reviewer_id": "ops_after_restart"},
+            )
+            assert approve.status_code == 200
+            assert approve.json()["status"] == "COMPLETED"
+
+        async with aiosqlite.connect(str(settings.database_path)) as conn:
+            async with conn.execute("SELECT COUNT(*) FROM purchase_orders;") as cur:
+                po_row = await cur.fetchone()
+                assert po_row is not None and int(po_row[0]) == 15
+
+    get_settings.cache_clear()
+
+
+@pytest.mark.integration
+async def test_priority4_b7_divergence_b2_orphan_and_post_action_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = await _make_test_settings(tmp_path, monkeypatch)
+    bridge = MCPToolBridge({"inventory": inventory_server, "policy": policy_server})
+    router = LLMRouter(primary=_StubLLMAdapter(), allow_deterministic_fallback=False)
+    app = create_app(settings, mcp_bridge=bridge, llm_router=router)
+
+    async with app.router.lifespan_context(app):
+        runtime = app.state.runtime
+        checkpointer = runtime.graph.checkpointer
+
+        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            # 1. B7 divergence: simulate SIGKILL right after _apply_hitl_decision commits enterprise.db
+            #    and before LangGraph writes the post-resume checkpoint to checkpoints.db.
+            paused = await client.post(
+                "/api/v1/audits",
+                params={"wait": "true"},
+                json={"prompt": "Audit IGBT B7 divergence", "sku_id": "SKU-IGBT-102"},
+            )
+            assert paused.status_code == 200
+            b7_thread = paused.json()["thread_id"]
+            b7_approval = paused.json()["pending_approval_id"]
+
+            await hitl_gate_module._apply_hitl_decision(
+                settings.database_path,
+                approval_id=b7_approval,
+                decision=ApprovalDecisionRequest(decision="APPROVED", reviewer_id="ops_b7"),
+                thread_id=b7_thread,
+            )
+
+        # Reconcile detects B7 divergence WITHOUT modifying checkpoints.db or enterprise.db
+        b7_report = await reconcile_workflows(graph=runtime.graph, db_path=settings.database_path)
+        assert b7_report.checkpoint_divergences == 1
+        cp_after = await runtime.graph.aget_state({"configurable": {"thread_id": b7_thread}})
+        assert len(cp_after.interrupts) == 1  # untouched
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            snap_resp = await client.get(f"/api/v1/audits/{b7_thread}")
+            assert snap_resp.status_code == 200
+            assert snap_resp.json()["status"] == "COMPLETED"
+            assert snap_resp.json()["hitl_interrupt_payload"] is None
+            retry_resp = await client.post(
+                f"/api/v1/approvals/{b7_thread}/decision",
+                json={"decision": "APPROVED", "reviewer_id": "ops_retry"},
+            )
+            assert retry_resp.status_code == 409
+
+        # 2. B2 orphan: LLM fails inside action_node AFTER draft_purchase_order committed
+        class _FailActionLLM:
+            provider_name = "stub"
+            model_name = "stub"
+
+            async def health_check(self) -> bool:
+                return True
+
+            async def generate(self, system_prompt: str, user_prompt: str) -> LLMResult:
+                if "escalation email" in system_prompt or "mitigation plan" in system_prompt:
+                    raise RuntimeError("simulated action llm crash")
+                return LLMResult(
+                    content="ok",
+                    provider="stub",
+                    model_name="stub",
+                    prompt_tokens=1,
+                    completion_tokens=1,
+                    tokens_per_sec=10.0,
+                )
+
+        fail_router = LLMRouter(primary=_FailActionLLM(), allow_deterministic_fallback=False)
+        fail_graph = build_supply_chain_graph(
+            checkpointer=checkpointer,
+            mcp_bridge=bridge,
+            llm_router=fail_router,
+            db_path=settings.database_path,
+        )
+        with pytest.raises((LLMUnavailableError, BaseExceptionGroup)):
+            await start_audit_run(
+                graph=fail_graph,
+                mcp_bridge=bridge,
+                db_path=settings.database_path,
+                prompt="Audit MCU B2 orphan crash",
+                sku_id="SKU-MCU-101",
+            )
+
+        orphan_report = await reconcile_workflows(
+            graph=runtime.graph, db_path=settings.database_path
+        )
+        assert orphan_report.orphaned_pending_approvals == 1
+
+        # Orphan draft must remain intact in PENDING_APPROVAL (never auto-deleted/rejected)
+        async with aiosqlite.connect(str(settings.database_path)) as conn:
+            async with conn.execute(
+                "SELECT status FROM pending_approvals WHERE sku_id = 'SKU-MCU-101';"
+            ) as cur:
+                assert await cur.fetchone() == ("PENDING_APPROVAL",)
+            async with conn.execute(
+                "SELECT status FROM pending_approvals WHERE approval_id = ?;", (b7_approval,)
+            ) as cur:
+                assert await cur.fetchone() == ("APPROVED",)
+
+        # 3. Post-action_node failure (inside hitl_gate_node) preserves recoverable approval_id on FAILED row
+        def _boom_interrupt(*_args: object, **_kwargs: object) -> object:
+            raise RuntimeError("hitl_gate boom")
+
+        monkeypatch.setattr(hitl_gate_module, "interrupt", _boom_interrupt)
+        with pytest.raises((RuntimeError, BaseExceptionGroup)):
+            await start_audit_run(
+                graph=runtime.graph,
+                mcp_bridge=bridge,
+                db_path=settings.database_path,
+                prompt="Audit BRG post-action failure",
+                sku_id="SKU-BRG-103",
+            )
+
+        async with aiosqlite.connect(str(settings.database_path)) as conn:
+            async with conn.execute(
+                """
+                SELECT status, approval_id FROM workflow_runs
+                WHERE target_sku_id = 'SKU-BRG-103';
+                """
+            ) as cur:
+                brg_row = await cur.fetchone()
+                assert brg_row is not None
+                assert brg_row[0] == "FAILED"
+                assert brg_row[1] is not None  # recovered cleanly!
+
+        # Only the B2 MCU orphan remains unlinked (BRG is linked)
+        final_report = await reconcile_workflows(
+            graph=runtime.graph, db_path=settings.database_path
+        )
+        assert final_report.orphaned_pending_approvals == 1
+
+    get_settings.cache_clear()
+
+
+@pytest.mark.unit
+async def test_priority4_unavailable_and_malformed_checkpoint_state_refuses_to_guess(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = await _make_test_settings(tmp_path, monkeypatch)
+    await seed_enterprise_database(settings.database_path, reset=True)
+
+    async with aiosqlite.connect(str(settings.database_path)) as conn:
+        for tid in ("THR-ERR", "THR-BAD-VALS", "THR-MISSING-PA"):
+            await conn.execute(
+                """
+                INSERT INTO workflow_runs (
+                    thread_id, trace_id, trigger_prompt, target_sku_id, status,
+                    active_agent, approval_id, summary_json, created_at, updated_at
+                ) VALUES (?, 'TRC-X', 'Fault test', NULL, 'RUNNING',
+                          'auditor', NULL, NULL, '2026-12-31T00:00:00Z', '2026-12-31T00:00:00Z');
+                """,
+                (tid,),
+            )
+        await conn.commit()
+
+    class _FaultyGraph:
+        async def aget_state(self, config: dict[str, object]) -> object:
+            tid = str(config["configurable"]["thread_id"])  # type: ignore[index]
+            if tid == "THR-ERR":
+                raise RuntimeError("checkpoint store unavailable")
+            if tid == "THR-BAD-VALS":
+                return SimpleNamespace(values="not-a-mapping", tasks=(), interrupts=(), next=())
+            return SimpleNamespace(
+                values={"pending_approval_id": "APR-VANISHED"},
+                tasks=(
+                    SimpleNamespace(
+                        interrupts=(SimpleNamespace(value={"approval_id": "APR-VANISHED"}),)
+                    ),
+                ),
+                interrupts=(),
+                next=("hitl_gate",),
+            )
+
+    report = await reconcile_workflows(graph=_FaultyGraph(), db_path=settings.database_path)
+    assert report.checkpoint_inspection_failures == 3
+    assert set(report.unreconciled_runs) == {"THR-ERR", "THR-BAD-VALS", "THR-MISSING-PA"}
+    assert report.running_to_failed == 0
+    assert report.running_to_awaiting == 0
+
+    # All three runs stay RUNNING (not guessed) and PO count is untouched
+    async with aiosqlite.connect(str(settings.database_path)) as conn:
+        async with conn.execute(
+            "SELECT status FROM workflow_runs WHERE thread_id IN ('THR-ERR', 'THR-BAD-VALS', 'THR-MISSING-PA');"
+        ) as cur:
+            statuses = [str(r[0]) for r in await cur.fetchall()]
+            assert statuses == ["RUNNING", "RUNNING", "RUNNING"]
+        async with conn.execute("SELECT COUNT(*) FROM purchase_orders;") as cur:
+            po_row = await cur.fetchone()
+            assert po_row is not None and int(po_row[0]) == 14
+
+    get_settings.cache_clear()
+
+
+@pytest.mark.unit
+async def test_priority4_running_workflow_with_processed_approval_reconciles_idempotently(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = await _make_test_settings(tmp_path, monkeypatch)
+    await seed_enterprise_database(settings.database_path, reset=True)
+
+    async with aiosqlite.connect(str(settings.database_path)) as conn:
+        for aid, po_ref, sku_id, status in (
+            ("APR-PROC-APP", "DRAFT-PO-PAPP", "SKU-IGBT-102", "APPROVED"),
+            ("APR-PROC-REJ", "DRAFT-PO-PREJ", "SKU-MCU-101", "REJECTED"),
+        ):
+            await conn.execute(
+                """
+                INSERT INTO pending_approvals (
+                    approval_id, po_reference, sku_id, supplier_id, quantity,
+                    unit_price_usd, estimated_total_usd, shipping_mode, urgency_level,
+                    requires_executive_signoff, justification, policy_notes_json,
+                    requested_by, status, created_at, reviewed_at, reviewer_id
+                ) VALUES (?, ?, ?, 'SUP-001', 100, 100.0, 10000.0, 'STANDARD_GROUND',
+                          'HIGH', 0, 'Processed approval fixture', '[]', 'action_agent',
+                          ?, '2026-12-31T00:00:00Z', '2026-12-31T00:01:00Z', 'mgr_1');
+                """,
+                (aid, po_ref, sku_id, status),
+            )
+        await conn.execute(
+            """
+            INSERT INTO workflow_runs (
+                thread_id, trace_id, trigger_prompt, target_sku_id, status,
+                active_agent, approval_id, summary_json, created_at, updated_at
+            ) VALUES
+                ('THR-RUN-APP', 'TRC-APP', 'Processed approved', 'SKU-IGBT-102', 'RUNNING',
+                 'auditor', 'APR-PROC-APP', NULL, '2026-12-31T00:00:00Z', '2026-12-31T00:00:00Z'),
+                ('THR-RUN-REJ', 'TRC-REJ', 'Processed rejected', 'SKU-MCU-101', 'RUNNING',
+                 'auditor', 'APR-PROC-REJ', NULL, '2026-12-31T00:00:00Z', '2026-12-31T00:00:00Z');
+            """
+        )
+        await conn.commit()
+
+    class _EmptyCheckpointGraph:
+        async def aget_state(self, _config: dict[str, object]) -> object:
+            return SimpleNamespace(values={}, tasks=(), interrupts=(), next=())
+
+    first = await reconcile_workflows(graph=_EmptyCheckpointGraph(), db_path=settings.database_path)
+    assert first.running_to_completed == 1
+    assert first.running_to_rejected == 1
+    assert first.running_to_awaiting == 0
+    assert first.running_to_failed == 0
+
+    async with aiosqlite.connect(str(settings.database_path)) as conn:
+        async with conn.execute(
+            "SELECT thread_id, status, active_agent FROM workflow_runs ORDER BY thread_id;"
+        ) as cur:
+            assert [(str(r[0]), str(r[1]), str(r[2])) for r in await cur.fetchall()] == [
+                ("THR-RUN-APP", "COMPLETED", "hitl_gate"),
+                ("THR-RUN-REJ", "REJECTED", "hitl_gate"),
+            ]
+        async with conn.execute("SELECT COUNT(*) FROM purchase_orders;") as cur:
+            po_row = await cur.fetchone()
+            assert po_row is not None and int(po_row[0]) == 14
+
+    second = await reconcile_workflows(
+        graph=_EmptyCheckpointGraph(), db_path=settings.database_path
+    )
+    assert second.running_to_completed == 0
+    assert second.running_to_rejected == 0
+    assert second.running_to_awaiting == 0
+    assert second.running_to_failed == 0
+    assert second.awaiting_to_completed == 0
+    assert second.awaiting_to_rejected == 0
+
+    async with aiosqlite.connect(str(settings.database_path)) as conn:
+        async with conn.execute("SELECT COUNT(*) FROM purchase_orders;") as cur:
+            po_row = await cur.fetchone()
+            assert po_row is not None and int(po_row[0]) == 14
+
+    get_settings.cache_clear()
+
+
+@pytest.mark.unit
+async def test_priority4_start_audit_failure_when_aget_state_raises_preserves_error_and_warns(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import agents.runner as runner_module
+
+    settings = await _make_test_settings(tmp_path, monkeypatch)
+    await seed_enterprise_database(settings.database_path, reset=True)
+    bridge = MCPToolBridge({"inventory": inventory_server, "policy": policy_server})
+
+    warnings: list[tuple[str, dict[str, object]]] = []
+
+    def _capture_warning(event: str, **kwargs: object) -> None:
+        warnings.append((event, dict(kwargs)))
+
+    monkeypatch.setattr(runner_module._logger, "warning", _capture_warning)
+
+    class _FailingAuditGraph:
+        async def ainvoke(self, *_args: object, **_kwargs: object) -> object:
+            raise RuntimeError("original audit failure")
+
+        async def aget_state(self, *_args: object, **_kwargs: object) -> object:
+            raise RuntimeError("checkpoint lookup failed")
+
+    with pytest.raises((RuntimeError, BaseExceptionGroup)) as exc_info:
+        await start_audit_run(
+            graph=_FailingAuditGraph(),
+            mcp_bridge=bridge,
+            db_path=settings.database_path,
+            prompt="Audit where aget_state also fails",
+            sku_id="SKU-IGBT-102",
+            thread_id="THR-AGET-FAIL",
+        )
+
+    leaves: list[BaseException] = []
+    stack: list[BaseException] = [exc_info.value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, BaseExceptionGroup):
+            stack.extend(current.exceptions)
+        else:
+            leaves.append(current)
+    assert any(
+        isinstance(err, RuntimeError) and str(err) == "original audit failure" for err in leaves
+    )
+
+    assert len(warnings) == 1
+    assert warnings[0][0] == "start_audit_failure_state_inspection_failed"
+    assert warnings[0][1]["thread_id"] == "THR-AGET-FAIL"
+    assert "checkpoint lookup failed" in str(warnings[0][1]["error"])
+
+    async with aiosqlite.connect(str(settings.database_path)) as conn:
+        async with conn.execute(
+            "SELECT status, approval_id, active_agent FROM workflow_runs WHERE thread_id = 'THR-AGET-FAIL';"
+        ) as cur:
+            assert await cur.fetchone() == ("FAILED", None, "error")
+        async with conn.execute("SELECT COUNT(*) FROM purchase_orders;") as cur:
+            po_row = await cur.fetchone()
+            assert po_row is not None and int(po_row[0]) == 14
 
     get_settings.cache_clear()

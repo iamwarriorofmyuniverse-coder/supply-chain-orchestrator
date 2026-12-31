@@ -117,6 +117,32 @@ async def start_audit_run(
         async with mcp_bridge.open_sessions():
             result = await graph.ainvoke(initial_state, config)
     except Exception as exc:
+        recovered_approval_id: str | None = None
+        recovered_summary: dict[str, Any] | None = None
+        try:
+            cp_state = await graph.aget_state(config)
+            cp_values = getattr(cp_state, "values", None)
+            if isinstance(cp_values, dict):
+                raw_aid = cp_values.get("pending_approval_id")
+                if isinstance(raw_aid, str) and raw_aid.strip():
+                    candidate_aid = raw_aid.strip()
+                    async with open_sqlite_connection(db_path) as check_conn:
+                        async with check_conn.execute(
+                            "SELECT 1 FROM pending_approvals WHERE approval_id = ?;",
+                            (candidate_aid,),
+                        ) as check_cur:
+                            if await check_cur.fetchone() is not None:
+                                recovered_approval_id = candidate_aid
+                raw_plan = cp_values.get("mitigation_plan")
+                if isinstance(raw_plan, dict):
+                    recovered_summary = dict(raw_plan)
+        except Exception as inspect_exc:
+            _logger.warning(
+                "start_audit_failure_state_inspection_failed",
+                thread_id=run_thread_id,
+                trace_id=run_trace_id,
+                error=str(inspect_exc),
+            )
         await upsert_workflow_run(
             db_path,
             thread_id=run_thread_id,
@@ -125,6 +151,8 @@ async def start_audit_run(
             target_sku_id=sku_id,
             status="FAILED",
             active_agent="error",
+            approval_id=recovered_approval_id,
+            summary=recovered_summary,
         )
         if emitter is not None:
             dup_err = unwrap_duplicate_pending_error(exc)

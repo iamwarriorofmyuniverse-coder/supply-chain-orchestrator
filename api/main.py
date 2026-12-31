@@ -15,6 +15,7 @@ from agents.llm.gemini_adapter import GeminiLLMAdapter
 from agents.llm.ollama_adapter import OllamaLLMAdapter
 from agents.llm.router import LLMRouter
 from agents.mcp_client import MCPToolBridge, build_stdio_server_targets
+from agents.recovery import reconcile_workflows
 from api.dependencies import AppRuntime
 from api.event_bus import RunEventBus
 from api.routes.dashboard import router as dashboard_router
@@ -74,6 +75,10 @@ def create_app(
                 llm_router=active_router,
                 db_path=active_settings.database_path,
                 emitter=event_bus.publish,
+            )
+            await reconcile_workflows(
+                graph=compiled_graph,
+                db_path=active_settings.database_path,
             )
             runtime = AppRuntime(
                 settings=active_settings,
