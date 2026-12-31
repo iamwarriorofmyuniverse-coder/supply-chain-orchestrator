@@ -10,7 +10,8 @@ from langgraph.types import Command
 from agents.mcp_client import EventEmitter, MCPToolBridge, unwrap_duplicate_pending_error
 from agents.run_store import get_run_snapshot, upsert_workflow_run
 from agents.state import OrchestratorState
-from shared.exceptions import RecordNotFoundError
+from shared.db import open_sqlite_connection
+from shared.exceptions import ApprovalConflictError
 from shared.schemas.orchestrator import (
     AgentStreamEvent,
     ApprovalDecisionRequest,
@@ -155,9 +156,23 @@ async def resume_approval_run(
     """Resume an interrupted LangGraph workflow with human approve/reject decision."""
     snapshot = await get_run_snapshot(graph=graph, db_path=db_path, thread_id=thread_id)
     if snapshot.status != "AWAITING_APPROVAL":
-        raise RecordNotFoundError(
-            f"Thread '{thread_id}' is not awaiting approval (status={snapshot.status}).",
-            details={"thread_id": thread_id, "status": snapshot.status},
+        current_status: str = snapshot.status
+        if snapshot.pending_approval_id is not None:
+            async with open_sqlite_connection(db_path) as conn:
+                async with conn.execute(
+                    "SELECT status FROM pending_approvals WHERE approval_id = ?;",
+                    (snapshot.pending_approval_id,),
+                ) as cur:
+                    row = await cur.fetchone()
+                    if row is not None:
+                        current_status = str(row["status"])
+        raise ApprovalConflictError(
+            f"Thread '{thread_id}' is not awaiting approval (status={current_status}).",
+            details={
+                "thread_id": thread_id,
+                "approval_id": snapshot.pending_approval_id,
+                "current_status": current_status,
+            },
         )
 
     config: dict[str, Any] = {"configurable": {"thread_id": thread_id}}

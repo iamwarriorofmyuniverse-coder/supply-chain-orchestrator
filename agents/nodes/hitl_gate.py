@@ -11,6 +11,11 @@ from agents.mcp_client import EventEmitter, StepToolMetrics
 from agents.state import AgentNodeFn, OrchestratorState
 from agents.telemetry import record_agent_telemetry
 from shared.db import open_sqlite_connection
+from shared.exceptions import (
+    ApprovalConflictError,
+    DatabaseOperationError,
+    RecordNotFoundError,
+)
 from shared.schemas.orchestrator import (
     AgentStreamEvent,
     ApprovalDecisionRequest,
@@ -31,34 +36,77 @@ async def _apply_hitl_decision(
     created_po_id: str | None = None
 
     async with open_sqlite_connection(db_path) as conn:
-        await conn.execute(
-            """
-            UPDATE pending_approvals
-            SET status = ?, reviewed_at = ?, reviewer_id = ?
-            WHERE approval_id = ?;
-            """,
-            (decision.decision, now_iso, decision.reviewer_id, approval_id),
-        )
-
-        if decision.decision == "APPROVED":
+        await conn.execute("BEGIN IMMEDIATE;")
+        try:
             async with conn.execute(
                 """
-                SELECT pa.po_reference, pa.sku_id, pa.supplier_id, pa.quantity,
-                       pa.unit_price_usd, pa.estimated_total_usd, pa.shipping_mode,
-                       s.lead_time_days
-                FROM pending_approvals AS pa
-                JOIN suppliers AS s ON pa.supplier_id = s.supplier_id
-                WHERE pa.approval_id = ?;
+                UPDATE pending_approvals
+                SET status = ?, reviewed_at = ?, reviewer_id = ?
+                WHERE approval_id = ?
+                  AND status = 'PENDING_APPROVAL';
                 """,
-                (approval_id,),
+                (decision.decision, now_iso, decision.reviewer_id, approval_id),
             ) as cur:
-                row = await cur.fetchone()
-            if row is not None:
+                updated_rows = cur.rowcount
+
+            if updated_rows == 0:
+                async with conn.execute(
+                    """
+                    SELECT status, reviewer_id, reviewed_at
+                    FROM pending_approvals
+                    WHERE approval_id = ?;
+                    """,
+                    (approval_id,),
+                ) as state_cur:
+                    existing = await state_cur.fetchone()
+                await conn.rollback()
+                if existing is None:
+                    raise RecordNotFoundError(
+                        f"Pending approval '{approval_id}' not found.",
+                        details={"approval_id": approval_id},
+                    )
+                current_status = str(existing["status"])
+                raise ApprovalConflictError(
+                    f"Approval '{approval_id}' has already been processed (status={current_status}).",
+                    details={
+                        "approval_id": approval_id,
+                        "current_status": current_status,
+                        "reviewer_id": (
+                            str(existing["reviewer_id"])
+                            if existing["reviewer_id"] is not None
+                            else None
+                        ),
+                        "reviewed_at": (
+                            str(existing["reviewed_at"])
+                            if existing["reviewed_at"] is not None
+                            else None
+                        ),
+                    },
+                )
+
+            if decision.decision == "APPROVED":
+                async with conn.execute(
+                    """
+                    SELECT pa.po_reference, pa.sku_id, pa.supplier_id, pa.quantity,
+                           pa.unit_price_usd, pa.estimated_total_usd, pa.shipping_mode,
+                           s.lead_time_days
+                    FROM pending_approvals AS pa
+                    JOIN suppliers AS s ON pa.supplier_id = s.supplier_id
+                    WHERE pa.approval_id = ?;
+                    """,
+                    (approval_id,),
+                ) as row_cur:
+                    row = await row_cur.fetchone()
+                if row is None:
+                    raise DatabaseOperationError(
+                        f"Failed to load approved draft '{approval_id}' for PO creation.",
+                        details={"approval_id": approval_id},
+                    )
                 created_po_id = str(row["po_reference"]).replace("DRAFT-", "")
                 expected_iso = (now + timedelta(days=int(row["lead_time_days"]))).isoformat()
                 await conn.execute(
                     """
-                    INSERT OR IGNORE INTO purchase_orders (
+                    INSERT INTO purchase_orders (
                         po_id, sku_id, supplier_id, quantity, unit_price_usd,
                         total_cost_usd, shipping_mode, status, ordered_at,
                         expected_delivery_at, actual_delivery_at
@@ -76,7 +124,11 @@ async def _apply_hitl_decision(
                         expected_iso,
                     ),
                 )
-        await conn.commit()
+            await conn.commit()
+        except BaseException:
+            if conn.in_transaction:
+                await conn.rollback()
+            raise
     return created_po_id
 
 

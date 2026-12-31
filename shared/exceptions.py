@@ -80,3 +80,10 @@ class DuplicatePendingOrderError(OrchestratorError):
 
     def __init__(self, message: str, *, details: dict[str, Any] | None = None) -> None:
         super().__init__(message, code="DUPLICATE_PENDING_PO", details=details)
+
+
+class ApprovalConflictError(OrchestratorError):
+    """Raised when an approval decision targets an already processed approval or workflow."""
+
+    def __init__(self, message: str, *, details: dict[str, Any] | None = None) -> None:
+        super().__init__(message, code="APPROVAL_ALREADY_PROCESSED", details=details)

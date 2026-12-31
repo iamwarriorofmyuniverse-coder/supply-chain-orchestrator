@@ -23,6 +23,7 @@ from api.routes.orchestrator import router as orchestrator_router
 from shared.config import Settings, get_settings
 from shared.db import initialize_database
 from shared.exceptions import (
+    ApprovalConflictError,
     DuplicatePendingOrderError,
     OrchestratorError,
     RecordNotFoundError,
@@ -133,6 +134,13 @@ def create_app(
     @application.exception_handler(RecordNotFoundError)
     async def handle_not_found(_req: Request, exc: RecordNotFoundError) -> JSONResponse:
         return JSONResponse(status_code=404, content={"code": exc.code, "message": exc.message})
+
+    @application.exception_handler(ApprovalConflictError)
+    async def handle_approval_conflict(_req: Request, exc: ApprovalConflictError) -> JSONResponse:
+        return JSONResponse(
+            status_code=409,
+            content={"code": exc.code, "message": exc.message, "details": exc.details},
+        )
 
     @application.exception_handler(DuplicatePendingOrderError)
     async def handle_duplicate_pending(
